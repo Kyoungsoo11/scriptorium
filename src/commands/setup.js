@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const { spawn } = require('node:child_process');
 
 const { checkRequired } = require('../env');
-const { listDevices } = require('../native');
+const { listDevices, listApps } = require('../native');
 const { keepTrayApp } = require('../tray');
 const { outputDir } = require('../output');
 const { printJson } = require('./common');
@@ -41,7 +41,13 @@ async function cmdApp(env) {
 }
 
 function cmdDevices(env) {
-  printJson({ audio: listDevices(env) });
+  let apps;
+  try {
+    apps = listApps(env);
+  } catch (e) {
+    apps = { error: e.message };  // a failed program list must not hide the devices
+  }
+  printJson({ audio: listDevices(env), apps });
 }
 
 function cmdDoctor(env, opts) {

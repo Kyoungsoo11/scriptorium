@@ -4,6 +4,7 @@
 Offline lecture/meeting transcription for Windows — a small tray app and a non-interactive CLI, no server, no account.
 
 - 오디오·비디오 파일 전사, 마이크 + 컴퓨터 소리(시스템 오디오) 실시간 녹음 전사
+- **특정 프로그램 소리만 녹음**: 브라우저의 온라인 강의나 Zoom 회의 소리만 받고, 알림음·음악 같은 다른 프로그램 소리는 빼기
 - 화자 분리 (누가 말했는지 `SPEAKER_00`, `SPEAKER_01` …, 기본은 끔), 화자 이름 붙이기
 - 녹음·전사마다 `문서\Scriptorium\<제목>.txt` 전사본, 자막(SRT/VTT)·Markdown·JSON 내보내기, 노트 검색
 - **모든 명령이 옵션만으로 끝까지 실행**된다. 묻는 화면이 없어서 스크립트·자동화·AI 에이전트가 호출하기 좋다
@@ -93,9 +94,10 @@ scriptorium.cmd transcribe "D:\강의\3주차.mp4" --out 3주차.srt
 **창**
 
 - **진행 중**: 녹음(제목, `녹음 중 00:00`, 가장 최근에 전사된 문장, 마이크 음소거·무신호 경고는 빨간색)과 파일 전사(진행률, 여러 파일이면 몇 번째인지). 녹음마다 **일시 정지**/**재개**와 **정지** 버튼. 일시 정지한 동안은 녹음하지 않고, 시간도 멈춘다
-- **새 녹음**: 제목(비우면 날짜와 시간), 소리(마이크 + 컴퓨터 소리 / 컴퓨터 소리만 / 마이크만), 마이크, 언어. **고급 설정**: 화자 분리(기본은 끔, 켜면 화자 수를 적을 수 있고 비우면 자동), 시간 제한(`50m`, `1h30m`), 단어 힌트. **녹음 시작**(또는 Enter). 녹음이 진행 중이어도 더 시작할 수 있다
+- **새 녹음**: 제목(비우면 날짜와 시간), 소리(마이크 + 컴퓨터 소리 / 컴퓨터 소리만 / 마이크만), 프로그램(모든 프로그램, 또는 소리를 내고 있는 프로그램 하나: 그 프로그램 소리만 녹음. **새로고침**으로 목록을 다시 읽는다), 마이크, 언어. **고급 설정**: 화자 분리(기본은 끔, 켜면 화자 수를 적을 수 있고 비우면 자동), 시간 제한(`50m`, `1h30m`), 단어 힌트. **녹음 시작**(또는 Enter). 녹음이 진행 중이어도 더 시작할 수 있다
 - 같은 제목의 녹음이 이미 있으면 덮어쓸지 묻는다. **아니요**를 누르면 제목을 바꿔 다시 시작하면 된다
-- 마지막으로 고른 소리·마이크·언어는 기억한다. 화자 분리는 기억하지 않는다 (앱을 켤 때마다 끔)
+- 녹음할 프로그램을 골랐는데 녹음 중에 그 프로그램을 닫으면, 녹음은 계속되지만 그 뒤로는 무음이고 진행 중 행에 빨간색으로 `… 종료됨`이 뜨고 알림이 온다. 다시 열었다면 새 녹음을 시작한다
+- 마지막으로 고른 소리·프로그램·마이크·언어는 기억한다. 화자 분리는 기억하지 않는다 (앱을 켤 때마다 끔)
 - **정리…**: 쌓인 파일 비우기. 이전 녹음 음성(`recordings`), 작업 기록(`run`), 모두 중에서 고르면 몇 개, 몇 MB인지 보여 주고 확인한 뒤 지운다 → [clean](#clean--쌓인-파일-정리)
 
 **녹음 결과**: `문서\Scriptorium` 폴더에 제목 이름으로 두 파일이 생긴다 (예: `자료구조 7주차.wav`, `자료구조 7주차.txt`). 전사본은 아래처럼 시간과 문장이 번갈아 나온다. 화자가 2명 이상이면 시간 옆에 화자 이름이 붙고, 화자 이름을 바꾸면 전사본도 다시 쓴다.
@@ -135,7 +137,7 @@ scriptorium <명령> [옵션]
 | `speakers rename …` | 화자 이름 붙이기 |
 | `clean …` | 쌓인 파일 정리 (`recordings`, `run` 폴더 비우기) |
 | `app` | 트레이 앱 열기 |
-| `devices` | 오디오 장치 목록 |
+| `devices` | 오디오 장치와 소리를 내는 프로그램 목록 |
 | `doctor` | 엔진·모델·오디오 장치 점검 |
 | `help`, `version` | 도움말, 버전 |
 
@@ -189,6 +191,12 @@ scriptorium record --mic none --duration 1h30m
 
 # 대면 강의: 마이크만
 scriptorium record --no-system --duration 75m
+
+# 온라인 강의: 크롬 소리만 (다른 프로그램의 알림음·음악은 빠진다)
+scriptorium record --mic none --app chrome.exe --duration 1h30m
+
+# 화상 회의: 내 마이크 + Zoom 소리만
+scriptorium record --app Zoom.exe --title "팀 회의"
 
 # 특정 마이크 쓰기 (id는 devices 명령으로 확인)
 scriptorium record --mic "{0.0.1.00000000}.{xxxxxxxx-xxxx-...}" --duration 30m
@@ -259,7 +267,7 @@ scriptorium clean all --dry-run    # 지우지 않고 미리 보기
 ### devices / doctor
 
 ```bash
-scriptorium devices    # 마이크·스피커 목록 (id, 이름, 기본 장치 여부)
+scriptorium devices    # 마이크·스피커 목록 (id, 이름, 기본 장치 여부)과 소리를 낸 프로그램 목록 (apps)
 scriptorium doctor     # 엔진, 모델 4개, 기본 마이크·스피커, 데이터 폴더 점검
 ```
 
@@ -298,6 +306,7 @@ scriptorium doctor     # 엔진, 모델 4개, 기본 마이크·스피커, 데�
 | `--duration <시간>` | 이만큼 녹음하고 멈춤 (일시 정지한 시간은 빼고 셈). `90s`, `45m`, `1h30m`, `1:30:00`, 숫자만 쓰면 초 |
 | `--mic <id\|default\|none>` | 마이크. `none`이면 시스템 오디오만 |
 | `--no-system` | 시스템 오디오 끔 (마이크만) |
+| `--app <이름.exe\|pid>` | 시스템 오디오 대신 이 프로그램 소리만 (예: `chrome.exe`, `Zoom.exe`, `ms-teams.exe`). 자식 프로세스 소리도 포함한다(브라우저는 별도 프로세스에서 소리를 낸다). 녹음을 시작할 때 실행 중이어야 하고, `--no-system`과 함께 쓸 수 없다. 후보는 `devices`의 `apps` |
 | `--audio-out <파일.wav>` | 녹음 파일 위치 (전사본은 그 옆에) |
 | `--no-audio` | 녹음 파일을 남기지 않음 (전사본은 남김) |
 | `--detach` | 백그라운드로 시작하고 noteId를 출력한 뒤 바로 종료 |
@@ -445,6 +454,7 @@ scriptorium setup-claude
 - "`D:\회의\주간.m4a` 전사해 줘. 세 명이 말하니까 화자도 나눠 줘."
 - "아까 전사 끝났어? 끝났으면 핵심 내용 요약해 줘."
 - "온라인 강의 들을 거니까 컴퓨터 소리만 녹음해 줘." → 끝나면 "녹음 멈춰."
+- "크롬 소리만 녹음해 줘. 마이크는 빼고." (다른 프로그램 소리는 녹음되지 않는다)
 - "노트 중에 '세마포어' 나온 거 찾아줘."
 - "SPEAKER_01은 '김민수'로 바꾸고, 자막 파일로 바탕화면에 저장해 줘."
 
@@ -456,7 +466,7 @@ scriptorium setup-claude
 |---|---|
 | `scriptorium_transcribe_file` | 파일 전사를 백그라운드 작업으로 시작, jobId 반환 (전사본은 `문서\Scriptorium\<제목>.txt`) |
 | `scriptorium_get_job` | 작업 진행률·결과 (jobId 없이 부르면 최근 작업 목록) |
-| `scriptorium_start_recording` | 녹음 시작 (마이크/시스템 오디오/시간 제한 선택). 같은 제목의 파일이 있으면 실패하고, `overwrite: true`면 덮어씀 |
+| `scriptorium_start_recording` | 녹음 시작 (마이크/시스템 오디오/특정 프로그램(`app`)/시간 제한 선택). 같은 제목의 파일이 있으면 실패하고, `overwrite: true`면 덮어씀 |
 | `scriptorium_control_recording` | 녹음 일시 정지(`pause`), 다시 시작(`resume`), 정지(`stop`, 최대 50초 동안 마무리를 기다림) |
 | `scriptorium_list_recordings` | 실행 중인 녹음 |
 | `scriptorium_list_notes` | 노트 목록·검색 |
@@ -464,7 +474,7 @@ scriptorium setup-claude
 | `scriptorium_export_transcript` | 파일로 저장 (srt/vtt/txt/md/timed/json) |
 | `scriptorium_rename_speaker` | 화자 이름 붙이기 (녹음 옆 `.txt` 전사본도 다시 씀) |
 | `scriptorium_rename_note` | 노트 제목 바꾸기 |
-| `scriptorium_list_devices` | 오디오 장치 |
+| `scriptorium_list_devices` | 오디오 장치와 소리를 내는 프로그램 (`app`에 넘길 exe) |
 
 명령줄과 Claude가 같은 데이터 폴더(`%USERPROFILE%\.scriptorium`)를 쓰므로, 어느 쪽에서 만든 노트든 서로 보인다. 다른 MCP 클라이언트(Claude Code 등)에서도 `scriptorium mcp`를 서버로 등록해 쓸 수 있다.
 
@@ -587,6 +597,7 @@ CPU가 남아돌아 빨리 끝내고 싶으면 `--threads 16`처럼 직접 준�
 | 전사본에 화자가 안 나온다 | 화자 분리는 기본이 끔이다. `--diarize` 또는 `--speakers 2` |
 | 화자 수가 틀린다 | `--speakers 2`처럼 지정, 한 명이면 화자 분리를 끈다 |
 | 시스템 오디오가 녹음 안 된다 | 소리가 기본 출력 장치(`devices`의 `"default":true` 스피커)로 나는지 확인. 블루투스 장치를 바꾸면 다시 시작 |
+| `--app`으로 녹음했는데 소리가 비었다 | 그 프로그램이 녹음 시작 뒤 재시작했거나(새 프로세스는 따라가지 않는다) 다른 프로그램이 소리를 낸다. 웹 앱을 별도 창으로 설치한 경우(PWA)도 브라우저 exe다. `devices`의 `apps`에서 `"playing":true`인 것을 고른다 |
 | 마이크가 녹음 안 된다 | Windows 설정 → 개인 정보 → 마이크에서 데스크톱 앱 접근 허용 |
 | 느리다 | `--beam 1`, 화자 분리 끄기, 또는 더 작은 Whisper 모델(`--whisper-model`) |
 | Claude 채팅에 Scriptorium 도구가 안 보인다 | Claude Desktop을 트레이에서 완전히 종료 후 다시 열기. `scriptorium setup-claude --dry-run`으로 어느 설정 파일에 등록되는지 확인 |
@@ -604,6 +615,7 @@ scriptorium.cmd ─ runtime\node.exe ─ app\src\cli.js
                                        ├─ native.js ── scriptorium-core.exe (C++)
                                        │                 ├ decode : Media Foundation → 16 kHz mono
                                        │                 ├ capture: WASAPI 마이크 + 시스템 오디오(loopback) 믹스
+                                       │                 │          (--app: 한 프로그램의 프로세스 트리만, process loopback)
                                        │                 └ whisper: whisper.cpp 상주 프로세스 (stdin/stdout 파이프)
                                        ├─ speech.js ── sherpa-onnx (ONNX Runtime)
                                        │                 ├ Silero VAD: 말소리 구간 검출
@@ -704,5 +716,6 @@ Scriptorium 자체 코드는 [MIT 라이선스](LICENSE)다.
 - **실시간 녹음**: 묶음이 짧아 같은 소리를 파일로 전사할 때보다 약간 부정확할 수 있다. 화자 라벨은 녹음이 끝난 뒤에 붙는다.
 - **MP3**: 앞부분 인코더 지연(약 50 ms)만큼 시간이 늦게 찍힌다.
 - 메모리: 화자 분리를 켜면 전체 오디오를 메모리에 둔다 (1시간에 약 230 MB).
+- **특정 프로그램 녹음**: Windows의 프로세스 루프백을 써서 빌드 20348 이상(Windows 11)이 필요하다. Windows 10에서는 시작할 때 오류가 난다 (검증 안 함). 녹음 중 그 프로그램이 다시 시작되면 따라가지 않는다. 같은 exe가 따로 여러 개 떠 있으면(예: 따로 실행한 두 인스턴스) 지금 소리를 내는 쪽 하나만 고른다. 프로세스 id를 주면 그 프로세스와 자식만 녹음한다.
 - **동시 녹음**: 녹음마다 음성 인식 모델을 따로 띄운다 (하나에 약 725 MB). 3개를 함께 돌리면 실시간 자막이 많이 밀리고 정지 후 마무리가 몇 분 걸린다 (16코어 노트북에서 측정). 최종 노트는 온전하다.
 - 검증 안 함: Windows 10, 다른 PC(AVX2 없는 CPU 등), 3시간 이상 녹음.

@@ -207,3 +207,23 @@ test('keepTrayApp starts the app only while it is not running, and stops checkin
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('record: --app needs system audio and a value', () => {
+  const { checkSources } = require('../src/commands/record');
+  assert.doesNotThrow(() => checkSources({ app: 'chrome.exe' }));
+  assert.doesNotThrow(() => checkSources({ app: 'zoom', mic: 'none' }), 'one program, no microphone');
+  assert.doesNotThrow(() => checkSources({}));
+  assert.throws(() => checkSources({ app: 'chrome.exe', system: false }), /cannot go with --no-system/);
+  assert.throws(() => checkSources({ app: '  ' }), /needs a program name/);
+  assert.throws(() => checkSources({ mic: 'none', system: false }), /Nothing to record/);
+});
+
+test('record: --app is a record option', () => {
+  const r = require('node:child_process').spawnSync(
+    process.execPath,
+    [path.join(__dirname, '..', 'bin', 'scriptorium.js'), 'record', '--app', 'x.exe', '--no-system'],
+    { encoding: 'utf8' },
+  );
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /cannot go with --no-system/);
+});

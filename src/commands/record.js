@@ -155,7 +155,7 @@ async function cmdRecordDetached(env, opts, argv) {
       throw new UsageError(e.message);
     }
   }
-  if (opts.mic === 'none' && opts.system === false) throw new UsageError('Nothing to record: --mic none with --no-system');
+  checkSources(opts);
   // A taken name is reported here (exit 3), not as "the recorder did not start".
   recordingTarget(env, opts, new Date());
   requireModels(env, options);
@@ -188,6 +188,16 @@ async function cmdRecordDetached(env, opts, argv) {
   throw new Error(`The background recorder did not start${reason} (log: ${logFile})`);
 }
 
+/** Rejects source options that leave nothing to record or contradict each other. */
+function checkSources(opts) {
+  if (opts.mic === 'none' && opts.system === false) throw new UsageError('Nothing to record: --mic none with --no-system');
+  if (opts.app !== undefined) {
+    if (opts.system === false)
+      throw new UsageError('--app records one program instead of all system audio; it cannot go with --no-system');
+    if (!/\S/.test(String(opts.app))) throw new UsageError('--app needs a program name (e.g. chrome.exe) or a process id');
+  }
+}
+
 const MUTED_WARNING =
   'The microphone is muted in Windows, so it records silence. Unmute it (mic mute key, or Settings > System > Sound > Input).';
 // A muted speaker is not reported at all: WASAPI loopback still receives the audio (checked on Realtek),
@@ -195,11 +205,15 @@ const MUTED_WARNING =
 const SILENT_WARNING =
   'The microphone has sent pure digital silence for 10 s: it is muted (mute key or switch) or blocked. Nothing it hears is being recorded.';
 
-/** Human-readable problems for a recording's mute / silence state. */
+const appExitedWarning = exe =>
+  `${exe} was closed, so its sound is no longer recorded (silence from it until the recording stops). Start a new recording after reopening it.`;
+
+/** Human-readable problems for a recording's mute / silence / program state. */
 function audioWarnings(a) {
   const w = [];
   if (a.microphoneMuted) w.push(MUTED_WARNING);
   else if (a.microphoneSilent) w.push(SILENT_WARNING);
+  if (a.appExited) w.push(appExitedWarning(a.app?.exe ?? 'The program'));
   return w;
 }
 
@@ -209,7 +223,7 @@ async function cmdRecord(env, opts, argv) {
   const options = transcriptionOptions(opts, env);
   requireModels(env, options);
   const duration = opts.duration ? parseDuration(opts.duration) : null;
-  if (opts.mic === 'none' && opts.system === false) throw new UsageError('Nothing to record: --mic none with --no-system');
+  checkSources(opts);
   const startedAt = new Date();
   // Checked before anything starts, so a taken name costs nothing; the empty .txt then holds the
   // name while the recognizer loads (another recording with this title sees it).
@@ -219,7 +233,8 @@ async function cmdRecord(env, opts, argv) {
   const store = opts.save === false ? null : openStore(env);
   const stream = streamer(opts);
 
-  const capture = new Capture(env, { mic: opts.mic || 'default', system: opts.system !== false });
+  const app = opts.app !== undefined ? String(opts.app).trim() : null;
+  const capture = new Capture(env, { mic: opts.mic || 'default', system: opts.system !== false, app });
   const run = new TranscriptionRun({
     env,
     store,
@@ -274,7 +289,8 @@ async function cmdRecord(env, opts, argv) {
 
   // Mute / digital-silence state, kept in the state file so `status` (and the MCP tools) can show it.
   // The tray app reads this file too; phase turns "finishing" once the recording was told to stop.
-  const audioState = { microphoneMuted: null, microphoneSilent: false };
+  // app: the one program recorded instead of all system audio ({ pid, exe, name }), or null.
+  const audioState = { microphoneMuted: null, microphoneSilent: false, app: null, appExited: false };
   let stateReady = false;
   let phase = 'recording';
   // Never throws: it runs inside capture event handlers, and a failed status update must not stop
@@ -320,12 +336,17 @@ async function cmdRecord(env, opts, argv) {
   };
   capture.on('started', msg => {
     audioState.microphoneMuted = msg.microphoneMuted ?? null;
+    audioState.app = msg.app ?? null;
+    if (msg.app) log(`recording only the sound of ${msg.app.name} (${msg.app.exe}, pid ${msg.app.pid})`);
     for (const w of audioWarnings(audioState)) log(`warning: ${w}`);
   });
   capture.on('audio-state', msg => {
     if (msg.event === 'mute') {
       audioState.microphoneMuted = msg.muted;
       log(`${msg.source} ${msg.muted ? 'muted' : 'unmuted'}`);
+    } else if (msg.event === 'app-exited') {
+      audioState.appExited = true;
+      log(`warning: ${appExitedWarning(msg.exe)}`);
     } else if (msg.event === 'silent') {
       audioState.microphoneSilent = msg.silent;
       log(msg.silent ? `warning: ${SILENT_WARNING}` : 'microphone signal is back');
@@ -394,7 +415,13 @@ async function cmdRecord(env, opts, argv) {
 
   try {
     const audio = wav?.close() ?? null;
-    if (audio) run.attachFile('recording', audio.path, { seconds: audio.seconds, sampleRate: 16000, format: 'wav' });
+    if (audio)
+      run.attachFile('recording', audio.path, {
+        seconds: audio.seconds,
+        sampleRate: 16000,
+        format: 'wav',
+        ...(audioState.app ? { app: { exe: audioState.app.exe, name: audioState.app.name } } : {}),
+      });
     log('finishing the transcript');
     const result = await run.finish();
     result.audioPath = audio?.path ?? null;
@@ -402,6 +429,7 @@ async function cmdRecord(env, opts, argv) {
     result.startedAt = startedAt.toISOString();
     result.pausedSeconds = Math.round((pausedMs + (pausedAt ? Date.now() - pausedAt : 0)) / 1000);
     result.stopReason = stopReason;
+    if (audioState.app) result.app = { exe: audioState.app.exe, name: audioState.app.name, exited: audioState.appExited };
     deliver(result, opts, { stream, title });
     // A capture error still saves what was recorded, but the notice should say it went wrong.
     finished(stopReason !== 'error', {
@@ -422,6 +450,7 @@ async function cmdRecord(env, opts, argv) {
 }
 
 module.exports = {
+  checkSources,
   cmdRecord,
   cmdStop,
   recordingStatus,

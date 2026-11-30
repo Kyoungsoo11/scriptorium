@@ -4,9 +4,12 @@
 //   scriptorium-core devices                       JSON list of audio endpoints
 //   scriptorium-core decode <file>                 any audio/video file -> 16 kHz mono f32le on stdout
 //                                         (Media Foundation; first stderr line: {"duration":s})
-//   scriptorium-core capture [--mic <id|default|none>] [--no-system]
+//   scriptorium-core apps                          JSON list of programs with an audio session
+//   scriptorium-core capture [--mic <id|default|none>] [--no-system | --app <name.exe|pid>]
 //                                         microphone + system audio (WASAPI loopback), mixed,
-//                                         16 kHz mono f32le on stdout until stdin closes or "stop"
+//                                         16 kHz mono f32le on stdout until stdin closes or "stop".
+//                                         --app takes only that program's sound (process loopback,
+//                                         its whole process tree) instead of everything played.
 //   scriptorium-core whisper --model <file> [--lang ko] [--threads n] [--beam n] [--prompt text]
 //                   [--no-gpu] [--gpu n]
 //                                         persistent recognizer. Request on stdin:
@@ -22,6 +25,9 @@
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <endpointvolume.h>
+#include <audiopolicy.h>
+#include <audioclientactivationparams.h>
+#include <tlhelp32.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <mfapi.h>
 #include <mfidl.h>
@@ -29,12 +35,14 @@
 #include <fcntl.h>
 #include <io.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -46,6 +54,9 @@
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfreadwrite.lib")
 #pragma comment(lib, "mfuuid.lib")
+#pragma comment(lib, "mmdevapi.lib")
+#pragma comment(lib, "version.lib")
+#pragma comment(lib, "user32.lib")
 
 static const int SR = 16000;
 static const double PI = 3.14159265358979323846;
@@ -302,6 +313,246 @@ static int cmdDecode(const std::wstring &path) {
     return 0;
 }
 
+// ---- programs (audio sessions, process trees) -------------------------------------------------
+
+struct Proc {
+    DWORD parent = 0;
+    std::wstring exe;
+};
+
+static std::wstring lower(std::wstring s) {
+    for (auto &c : s) c = (wchar_t)towlower(c);
+    return s;
+}
+
+static std::map<DWORD, Proc> processTable() {
+    std::map<DWORD, Proc> t;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return t;
+    PROCESSENTRY32W e{};
+    e.dwSize = sizeof e;
+    for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e))
+        t[e.th32ProcessID] = {e.th32ParentProcessID, e.szExeFile};
+    CloseHandle(snap);
+    return t;
+}
+
+// Topmost ancestor running the same program. Browsers and meeting apps play sound from a child
+// process (Chrome's audio service, Teams' WebView), and capturing the root's tree takes all of it.
+static DWORD rootOf(const std::map<DWORD, Proc> &t, DWORD pid) {
+    auto self = t.find(pid);
+    if (self == t.end()) return pid;
+    std::wstring exe = lower(self->second.exe);
+    DWORD cur = pid;
+    for (int guard = 0; guard < 64; guard++) {
+        auto p = t.find(t.at(cur).parent);
+        if (p == t.end() || p->first == cur || p->first == 0 || lower(p->second.exe) != exe) break;
+        cur = p->first;
+    }
+    return cur;
+}
+
+// "Google Chrome" for chrome.exe: the FileDescription of the program's version resource.
+static std::string programName(DWORD pid, const std::wstring &exe) {
+    std::string fallback = utf8(exe);
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return fallback;
+    wchar_t path[MAX_PATH * 2];
+    DWORD n = (DWORD)std::size(path);
+    BOOL ok = QueryFullProcessImageNameW(h, 0, path, &n);
+    CloseHandle(h);
+    if (!ok) return fallback;
+    DWORD dummy = 0, size = GetFileVersionInfoSizeW(path, &dummy);
+    if (!size) return fallback;
+    std::vector<BYTE> buf(size);
+    if (!GetFileVersionInfoW(path, 0, size, buf.data())) return fallback;
+    struct Translation { WORD lang, cp; } *tr = nullptr;
+    UINT len = 0;
+    if (!VerQueryValueW(buf.data(), L"\\VarFileInfo\\Translation", (void **)&tr, &len) || len < 4) return fallback;
+    wchar_t key[64];
+    swprintf(key, std::size(key), L"\\StringFileInfo\\%04x%04x\\FileDescription", tr->lang, tr->cp);
+    wchar_t *desc = nullptr;
+    if (!VerQueryValueW(buf.data(), key, (void **)&desc, &len) || len < 2 || !desc[0]) return fallback;
+    return utf8(desc);
+}
+
+struct Program {
+    DWORD pid = 0;  // root of the process tree
+    std::wstring exe;
+    bool playing = false;
+    std::string title;  // a visible window's title, when it has one
+};
+
+// Programs with an audio session on any output device, one per process tree.
+static std::vector<Program> listPrograms(const std::map<DWORD, Proc> &t) {
+    std::map<DWORD, Program> byRoot;
+    Com<IMMDeviceEnumerator> en;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en)))) return {};
+    Com<IMMDeviceCollection> col;
+    if (FAILED(en->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &col))) return {};
+    UINT nd = 0;
+    col->GetCount(&nd);
+    for (UINT i = 0; i < nd; i++) {
+        Com<IMMDevice> d;
+        Com<IAudioSessionManager2> mgr;
+        Com<IAudioSessionEnumerator> sessions;
+        if (FAILED(col->Item(i, &d)) ||
+            FAILED(d->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, (void **)&mgr)) ||
+            FAILED(mgr->GetSessionEnumerator(&sessions)))
+            continue;
+        int ns = 0;
+        sessions->GetCount(&ns);
+        for (int k = 0; k < ns; k++) {
+            Com<IAudioSessionControl> c;
+            Com<IAudioSessionControl2> c2;
+            if (FAILED(sessions->GetSession(k, &c)) || FAILED(c->QueryInterface(IID_PPV_ARGS(&c2)))) continue;
+            if (c2->IsSystemSoundsSession() == S_OK) continue;
+            DWORD pid = 0;
+            AudioSessionState st = AudioSessionStateInactive;
+            if (c2->GetProcessId(&pid) != S_OK || pid == 0 || pid == GetCurrentProcessId()) continue;
+            if (FAILED(c2->GetState(&st)) || st == AudioSessionStateExpired) continue;
+            if (t.find(pid) == t.end()) continue;  // the process is gone; its session lingers for a while
+            if (lower(t.at(pid).exe) == L"audiodg.exe") continue;  // Windows' own audio engine
+            DWORD root = rootOf(t, pid);
+            Program &p = byRoot[root];
+            p.pid = root;
+            p.exe = t.at(root).exe;
+            p.playing = p.playing || st == AudioSessionStateActive;
+        }
+    }
+    if (byRoot.empty()) return {};
+    // Window titles, for telling two programs (or a browser tab) apart in a list.
+    struct Ctx {
+        const std::map<DWORD, Proc> *t;
+        std::map<DWORD, Program> *byRoot;
+    } ctx{&t, &byRoot};
+    EnumWindows(
+        [](HWND w, LPARAM lp) -> BOOL {
+            auto &c = *(Ctx *)lp;
+            if (!IsWindowVisible(w) || GetWindow(w, GW_OWNER)) return TRUE;
+            DWORD pid = 0;
+            GetWindowThreadProcessId(w, &pid);
+            auto it = c.byRoot->find(rootOf(*c.t, pid));
+            if (it == c.byRoot->end() || !it->second.title.empty()) return TRUE;
+            wchar_t text[256];
+            int n = GetWindowTextW(w, text, (int)std::size(text));
+            if (n > 0) it->second.title = utf8(std::wstring(text, n));
+            return TRUE;
+        },
+        (LPARAM)&ctx);
+    std::vector<Program> out;
+    for (auto &kv : byRoot) out.push_back(kv.second);
+    return out;
+}
+
+static int cmdApps() {
+    auto t = processTable();
+    std::string out = "[";
+    bool first = true;
+    for (const Program &p : listPrograms(t)) {
+        out += std::string(first ? "" : ",") + "{\"pid\":" + std::to_string(p.pid) + ",\"exe\":" + jstr(utf8(p.exe)) +
+               ",\"name\":" + jstr(programName(p.pid, p.exe)) + ",\"title\":" + jstr(p.title) +
+               ",\"playing\":" + (p.playing ? "true" : "false") + "}";
+        first = false;
+    }
+    printf("%s]\n", out.c_str());
+    return 0;
+}
+
+// --app value -> the process tree to capture. A number is taken as that process; a name
+// ("chrome.exe" or "chrome") as the root of its tree, preferring one that is playing sound.
+static DWORD resolveApp(const std::wstring &arg, std::wstring &exe, std::string &err) {
+    auto t = processTable();
+    bool digits = !arg.empty() && arg.find_first_not_of(L"0123456789") == std::wstring::npos;
+    if (digits) {
+        DWORD pid = (DWORD)_wtoi64(arg.c_str());
+        auto it = t.find(pid);
+        if (pid == 0 || it == t.end()) {
+            err = "no running process with id " + utf8(arg);
+            return 0;
+        }
+        exe = it->second.exe;
+        return pid;
+    }
+    std::wstring want = lower(arg);
+    if (want.size() < 4 || want.compare(want.size() - 4, 4, L".exe") != 0) want += L".exe";
+    std::vector<DWORD> roots;
+    for (auto &kv : t)
+        if (lower(kv.second.exe) == want && rootOf(t, kv.first) == kv.first) roots.push_back(kv.first);
+    if (roots.empty()) {
+        err = utf8(arg) + " is not running";
+        return 0;
+    }
+    DWORD best = roots[0];
+    int bestScore = 0;
+    for (const Program &p : listPrograms(t)) {
+        int score = p.playing ? 2 : 1;
+        if (std::find(roots.begin(), roots.end(), p.pid) != roots.end() && score > bestScore) {
+            best = p.pid;
+            bestScore = score;
+        }
+    }
+    exe = t.at(best).exe;
+    return best;
+}
+
+// Completion of ActivateAudioInterfaceAsync, the only way to get a process-loopback client.
+// Lives on the caller's stack, which waits for it, so reference counting is a formality.
+class Activation : public IActivateAudioInterfaceCompletionHandler, public IAgileObject {
+public:
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HRESULT hr = E_FAIL;
+    IAudioClient *client = nullptr;
+    ~Activation() { CloseHandle(done); }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
+    ULONG STDMETHODCALLTYPE Release() override { return InterlockedDecrement(&ref_); }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+        if (iid == __uuidof(IUnknown) || iid == __uuidof(IActivateAudioInterfaceCompletionHandler))
+            *out = static_cast<IActivateAudioInterfaceCompletionHandler *>(this);
+        else if (iid == __uuidof(IAgileObject))
+            *out = static_cast<IAgileObject *>(this);
+        else {
+            *out = nullptr;
+            return E_NOINTERFACE;
+        }
+        AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation *op) override {
+        HRESULT ahr = E_FAIL;
+        IUnknown *u = nullptr;
+        hr = op->GetActivateResult(&ahr, &u);
+        if (SUCCEEDED(hr)) hr = ahr;
+        if (SUCCEEDED(hr) && u) hr = u->QueryInterface(IID_PPV_ARGS(&client));
+        if (u) u->Release();
+        SetEvent(done);
+        return S_OK;
+    }
+
+private:
+    LONG ref_ = 1;
+};
+
+static HRESULT activateProcessLoopback(DWORD pid, IAudioClient **client) {
+    AUDIOCLIENT_ACTIVATION_PARAMS ap{};
+    ap.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+    ap.ProcessLoopbackParams.TargetProcessId = pid;
+    ap.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+    PROPVARIANT pv{};
+    pv.vt = VT_BLOB;
+    pv.blob.cbSize = sizeof ap;
+    pv.blob.pBlobData = (BYTE *)&ap;
+    Activation done;
+    Com<IActivateAudioInterfaceAsyncOperation> op;
+    HRESULT hr = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, __uuidof(IAudioClient), &pv,
+                                             &done, &op);
+    if (FAILED(hr)) return hr;
+    if (WaitForSingleObject(done.done, 10000) != WAIT_OBJECT_0) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    if (FAILED(done.hr)) return done.hr;
+    *client = done.client;
+    return S_OK;
+}
+
 // ---- capture (WASAPI) ---------------------------------------------------------------------------
 
 struct Source {
@@ -329,7 +580,17 @@ struct Source {
     HRESULT open(IMMDevice *dev) {
         if (!loopback) dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void **)&vol);
         muted = readMuted();
-        HRESULT hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void **)&client);
+        return start([&](IAudioClient **c) { return dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void **)c); },
+                     false);
+    }
+
+    // One program's sound (its whole process tree), whatever device it plays on.
+    HRESULT openProcess(DWORD pid) {
+        return start([&](IAudioClient **c) { return activateProcessLoopback(pid, c); }, true);
+    }
+
+    template <class Activate> HRESULT start(Activate activate, bool process) {
+        HRESULT hr = activate(&client);
         if (FAILED(hr)) return hr;
         DWORD flags = loopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0;
         // First choice: let Windows convert to 16 kHz mono float.
@@ -344,21 +605,34 @@ struct Source {
                                 flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
                                 2000000, 0, &f, nullptr);
         if (FAILED(hr)) {
-            // Fallback: device mix format, converted here.
+            // Fallback: the device's mix format (a process-loopback client has none: 48 kHz stereo
+            // float, which it always takes), converted here.
             client.p->Release();
             client.p = nullptr;
-            hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void **)&client);
+            hr = activate(&client);
             if (FAILED(hr)) return hr;
             WAVEFORMATEX *mix = nullptr;
-            hr = client->GetMixFormat(&mix);
-            if (FAILED(hr)) return hr;
+            if (process) {
+                mix = (WAVEFORMATEX *)CoTaskMemAlloc(sizeof(WAVEFORMATEX));
+                *mix = {};
+                mix->wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+                mix->nChannels = 2;
+                mix->nSamplesPerSec = 48000;
+                mix->wBitsPerSample = 32;
+                mix->nBlockAlign = 8;
+                mix->nAvgBytesPerSec = 48000 * 8;
+            } else {
+                hr = client->GetMixFormat(&mix);
+                if (FAILED(hr)) return hr;
+            }
             channels = mix->nChannels;
             bits = mix->wBitsPerSample;
             isFloat = mix->wFormatTag == WAVE_FORMAT_IEEE_FLOAT ||
                       (mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
                        ((WAVEFORMATEXTENSIBLE *)mix)->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
             rs = new Resampler((int)mix->nSamplesPerSec, SR);
-            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2000000, 0, mix, nullptr);
+            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags | (process ? AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM : 0),
+                                    2000000, 0, mix, nullptr);
             CoTaskMemFree(mix);
             if (FAILED(hr)) return hr;
         }
@@ -413,9 +687,17 @@ struct Source {
     }
 };
 
-static int cmdCapture(const std::wstring &micArg, bool useSystem) {
+static int cmdCapture(const std::wstring &micArg, bool useSystem, const std::wstring &appArg) {
     bool useMic = micArg != L"none";
     if (!useMic && !useSystem) return fail("nothing to capture: microphone and system audio are both off");
+    // --app: one program's sound takes the place of everything the computer plays.
+    DWORD appPid = 0;
+    std::wstring appExe;
+    if (!appArg.empty()) {
+        std::string err;
+        appPid = resolveApp(appArg, appExe, err);
+        if (!appPid) return fail(err);
+    }
     Com<IMMDeviceEnumerator> en;
     HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en));
     if (FAILED(hr)) return fail("cannot open audio devices", hr);
@@ -431,7 +713,14 @@ static int cmdCapture(const std::wstring &micArg, bool useSystem) {
         hr = mic.open(d);
         if (FAILED(hr)) return fail("cannot start the microphone " + micName, hr);
     }
-    if (useSystem) {
+    std::string appJson = "null";
+    if (appPid) {
+        hr = sys.openProcess(appPid);
+        // Not a fallback to everything played: the user asked for this program only.
+        if (FAILED(hr)) return fail("cannot capture the sound of " + utf8(appExe), hr);
+        appJson = "{\"pid\":" + std::to_string(appPid) + ",\"exe\":" + jstr(utf8(appExe)) +
+                  ",\"name\":" + jstr(programName(appPid, appExe)) + "}";
+    } else if (useSystem) {
         Com<IMMDevice> d;
         hr = en->GetDefaultAudioEndpoint(eRender, eConsole, &d);
         if (SUCCEEDED(hr)) {
@@ -445,7 +734,7 @@ static int cmdCapture(const std::wstring &micArg, bool useSystem) {
         }
     }
     logj("{\"event\":\"started\",\"microphone\":" + (useMic ? jstr(micName) : std::string("null")) +
-         ",\"system\":" + (useSystem ? jstr(sysName) : std::string("null")) +
+         ",\"system\":" + (useSystem && !appPid ? jstr(sysName) : std::string("null")) + ",\"app\":" + appJson +
          ",\"microphoneMuted\":" + (useMic ? jmuted(mic.muted) : std::string("null")) + "}");
 
     std::atomic<bool> stop{false};
@@ -461,6 +750,7 @@ static int cmdCapture(const std::wstring &micArg, bool useSystem) {
     const size_t MAX_SYS_BACKLOG = SR / 2;  // drop system audio that falls more than 0.5 s behind
     const ULONGLONG SILENT_MS = 10000;  // a live microphone never sends 10 s under -100 dBFS
     ULONGLONG start = GetTickCount64(), lastCheck = start;
+    HANDLE appProc = appPid ? OpenProcess(SYNCHRONIZE, FALSE, appPid) : nullptr;
     mic.lastSignal = start;
     unsigned long long emitted = 0;
     std::vector<float> out;
@@ -469,6 +759,12 @@ static int cmdCapture(const std::wstring &micArg, bool useSystem) {
         ULONGLONG now = GetTickCount64();
         if (now - lastCheck >= 1000) {
             lastCheck = now;
+            // A closed program leaves silence; the recording goes on until it is stopped.
+            if (appProc && WaitForSingleObject(appProc, 0) == WAIT_OBJECT_0) {
+                CloseHandle(appProc);
+                appProc = nullptr;
+                logj("{\"event\":\"app-exited\",\"exe\":" + jstr(utf8(appExe)) + "}");
+            }
             // The microphone can be muted mid-recording; report each change.
             if (useMic) {
                 int m = mic.readMuted();
@@ -485,7 +781,11 @@ static int cmdCapture(const std::wstring &micArg, bool useSystem) {
             }
         }
         if (useMic && !mic.poll()) return fail("the microphone stopped (device removed?)");
-        if (useSystem && !sys.poll()) {
+        if (useSystem && appPid && !sys.poll()) {
+            // Keep the clock running on silence, as for a closed program.
+            logj("{\"warning\":\"the program's sound stopped arriving; recording silence for it\"}");
+            sys.alive = false;
+        } else if (useSystem && !sys.poll()) {
             logj("{\"warning\":\"system audio stopped, continuing with the microphone\"}");
             useSystem = false;
             if (!useMic) return fail("system audio stopped");
@@ -523,6 +823,7 @@ static int cmdCapture(const std::wstring &micArg, bool useSystem) {
     }
     if (mic.alive) mic.client->Stop();
     if (sys.alive) sys.client->Stop();
+    if (appProc) CloseHandle(appProc);
     char b[96];
     snprintf(b, sizeof b, "{\"event\":\"stopped\",\"seconds\":%.2f}", emitted / (double)SR);
     logj(b);
@@ -632,7 +933,7 @@ int wmain(int argc, wchar_t **argv) {
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stdin), _O_BINARY);
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    if (argc < 2) return fail("usage: scriptorium-core devices | decode <file> | capture [...] | whisper --model <file> [...]");
+    if (argc < 2) return fail("usage: scriptorium-core devices | apps | decode <file> | capture [...] | whisper --model <file> [...]");
     std::wstring cmd = argv[1];
     auto opt = [&](const wchar_t *name, const std::wstring &def) {
         for (int i = 2; i + 1 < argc; i++)
@@ -646,7 +947,12 @@ int wmain(int argc, wchar_t **argv) {
     };
     if (cmd == L"devices") return cmdDevices();
     if (cmd == L"decode") return argc < 3 ? fail("decode needs a file") : cmdDecode(argv[2]);
-    if (cmd == L"capture") return cmdCapture(opt(L"--mic", L"default"), !flag(L"--no-system"));
+    if (cmd == L"apps") return cmdApps();
+    if (cmd == L"capture") {
+        std::wstring app = opt(L"--app", L"");
+        if (!app.empty() && flag(L"--no-system")) return fail("--app and --no-system cannot be used together");
+        return cmdCapture(opt(L"--mic", L"default"), !flag(L"--no-system"), app);
+    }
     if (cmd == L"whisper") {
         std::wstring model = opt(L"--model", L"");
         if (model.empty()) return fail("whisper needs --model");
