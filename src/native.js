@@ -39,10 +39,23 @@ function jsonLines(stream, onLine) {
   });
 }
 
-function listDevices(env) {
-  const r = spawnSync(env.coreExe, ['devices'], { encoding: 'utf8', windowsHide: true });
-  if (r.status !== 0) throw new Error(`scriptorium-core devices failed: ${r.stderr || r.error?.message}`);
+function coreJson(env, command) {
+  const r = spawnSync(env.coreExe, [command], { encoding: 'utf8', windowsHide: true });
+  if (r.status !== 0) throw new Error(`scriptorium-core ${command} failed: ${r.stderr || r.error?.message}`);
   return JSON.parse(r.stdout);
+}
+
+/** Audio endpoints: { id, name, input, output, default, muted? }. */
+function listDevices(env) {
+  return coreJson(env, 'devices');
+}
+
+/**
+ * Programs with an audio session, one per process tree: { pid, exe, name, title, playing }.
+ * Playing ones first. `pid` is the tree's root, the value `record --app` takes.
+ */
+function listApps(env) {
+  return coreJson(env, 'apps').sort((a, b) => b.playing - a.playing || a.name.localeCompare(b.name));
 }
 
 /**
@@ -86,15 +99,18 @@ function decodeFile(env, file, { onInfo, onChunk }) {
 }
 
 /**
- * Live microphone + system audio, mixed by scriptorium-core. Emits 'data' (Float32Array), 'started'
- * (with microphoneMuted), 'audio-state' ({event:'mute',source:'microphone',muted} or
- * {event:'silent',source:'microphone',silent}), 'warning', 'error', 'end'.
+ * Live microphone + system audio, mixed by scriptorium-core. With `app` (an exe name or pid) only
+ * that program's sound is taken instead of everything the computer plays. Emits 'data'
+ * (Float32Array), 'started' (with microphoneMuted, app), 'audio-state' ({event:'mute',source:
+ * 'microphone',muted}, {event:'silent',source:'microphone',silent} or {event:'app-exited',exe}),
+ * 'warning', 'error', 'end'.
  */
 class Capture extends EventEmitter {
-  constructor(env, { mic = 'default', system = true }) {
+  constructor(env, { mic = 'default', system = true, app = null }) {
     super();
     this.args = ['capture', '--mic', mic];
     if (!system) this.args.push('--no-system');
+    if (app) this.args.push('--app', String(app));
     this.env = env;
   }
 
@@ -109,7 +125,7 @@ class Capture extends EventEmitter {
           started = true;
           this.emit('started', msg);
           resolve(msg);
-        } else if (msg.event === 'mute' || msg.event === 'silent') this.emit('audio-state', msg);
+        } else if (msg.event === 'mute' || msg.event === 'silent' || msg.event === 'app-exited') this.emit('audio-state', msg);
         else if (msg.warning) this.emit('warning', msg.warning);
         else if (msg.error) {
           lastError = msg.error;
@@ -208,4 +224,4 @@ class Whisper {
   }
 }
 
-module.exports = { listDevices, decodeFile, Capture, Whisper, FloatStream };
+module.exports = { listDevices, listApps, decodeFile, Capture, Whisper, FloatStream };

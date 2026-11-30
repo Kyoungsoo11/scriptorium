@@ -17,7 +17,7 @@ const readline = require('node:readline');
 const { spawn } = require('node:child_process');
 
 const { resolveEnv } = require('./env');
-const { listDevices } = require('./native');
+const { listDevices, listApps } = require('./native');
 const notes = require('./commands/notes');
 const { DEFAULT_LANGUAGE } = require('./commands/common');
 const { setPaused, stopRecordings, recordingStatus } = require('./commands/record');
@@ -91,12 +91,15 @@ const TOOLS = [
     name: 'scriptorium_start_recording',
     title: 'Start recording and transcribing',
     description:
-      'Starts recording in the background and transcribing as it goes; returns the noteId. Captures the default microphone plus whatever the computer is playing, unless told otherwise. The result has audio.microphoneMuted; if it is true, or `warnings` is present, tell the user at once: a muted microphone records only silence.',
+      'Starts recording in the background and transcribing as it goes; returns the noteId. Captures the default microphone plus whatever the computer is playing, unless told otherwise; with `app`, only that program\'s sound instead of everything played (e.g. just the browser with the online lecture, not notification sounds or music). The result has audio.microphoneMuted; if it is true, or `warnings` is present, tell the user at once: a muted microphone records only silence. If the chosen program is closed during the recording, `warnings` says so and its sound is no longer recorded.',
     inputSchema: {
       type: 'object',
       properties: {
         mic: str('"default" (default), "none" for computer audio only, or a device id from scriptorium_list_devices.'),
         systemAudio: { type: 'boolean', description: 'Also capture what the computer plays (default true).' },
+        app: str(
+          'Record only this program\'s sound instead of everything the computer plays: an exe name ("chrome.exe", "Zoom.exe", "ms-teams.exe") or a pid, from `apps` in scriptorium_list_devices. Its child processes are included (a browser plays from one). It must be running. Cannot go with systemAudio false.',
+        ),
         duration: str('Stop automatically after this much recorded time, e.g. "50m", "1h30m". Omit to record until stopped.'),
         ...TRANSCRIBE_PROPS,
       },
@@ -196,7 +199,7 @@ const TOOLS = [
   {
     name: 'scriptorium_list_devices',
     title: 'Audio devices',
-    description: 'Microphones and speakers on this computer, with ids for scriptorium_start_recording, the default of each, and for microphones whether Windows has it muted (muted: true), which records only silence. Speakers have no muted field: computer audio is recorded even when the speaker is muted.',
+    description: 'Microphones and speakers on this computer, with ids for scriptorium_start_recording, the default of each, and for microphones whether Windows has it muted (muted: true), which records only silence. Speakers have no muted field: computer audio is recorded even when the speaker is muted. `apps` lists programs that have played sound (playing: true = right now), with the exe to pass as `app` to record only one of them; `title` is a window title, to tell which one the user means.',
     inputSchema: { type: 'object', properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -366,19 +369,24 @@ function listJobs(env) {
 
 // ---- tools -------------------------------------------------------------------------------------
 
+/** CLI arguments for scriptorium_start_recording. */
+function recordArgs(a) {
+  const args = ['record', '--detach', ...transcribeArgs(a)];
+  if (a.mic) args.push('--mic', String(a.mic));
+  if (a.systemAudio === false) args.push('--no-system');
+  if (a.app !== undefined && a.app !== null && a.app !== '') args.push('--app', String(a.app));
+  if (a.duration) args.push('--duration', String(a.duration));
+  return args;
+}
+
 async function callTool(env, name, a = {}) {
   switch (name) {
     case 'scriptorium_transcribe_file':
       return startJob(env, a);
     case 'scriptorium_get_job':
       return a.jobId ? readJob(env, a.jobId) : { jobs: listJobs(env) };
-    case 'scriptorium_start_recording': {
-      const args = ['record', '--detach', ...transcribeArgs(a)];
-      if (a.mic) args.push('--mic', String(a.mic));
-      if (a.systemAudio === false) args.push('--no-system');
-      if (a.duration) args.push('--duration', String(a.duration));
-      return cliJson(args, { timeoutMs: 120000 });
-    }
+    case 'scriptorium_start_recording':
+      return cliJson(recordArgs(a), { timeoutMs: 120000 });
     case 'scriptorium_control_recording': {
       need(a, 'action');
       const target = { id: a.noteId ? String(a.noteId) : undefined };
@@ -426,7 +434,15 @@ async function callTool(env, name, a = {}) {
       need(a, 'noteId', 'title');
       return direct(() => notes.renameNote(env, String(a.noteId), String(a.title)));
     case 'scriptorium_list_devices':
-      return direct(() => ({ audio: listDevices(env) }));
+      return direct(() => {
+        let apps;
+        try {
+          apps = listApps(env);
+        } catch (e) {
+          apps = { error: e.message };
+        }
+        return { audio: listDevices(env), apps };
+      });
     default:
       throw new ToolError(`Unknown tool ${name}`);
   }
@@ -492,4 +508,4 @@ function serve(opts = {}) {
   return new Promise(resolve => rl.on('close', resolve));
 }
 
-module.exports = { serve, TOOLS, callTool, readJob, transcribeArgs };
+module.exports = { serve, TOOLS, callTool, readJob, transcribeArgs, recordArgs };

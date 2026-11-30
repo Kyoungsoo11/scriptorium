@@ -52,7 +52,7 @@ App
   app                              open the Scriptorium tray app (start recordings, see what is running)
 
 Setup
-  devices                          audio devices
+  devices                          audio devices and programs playing sound
   doctor                           check that the engine and models are in place
   setup-claude [--remove [--if-own]] [--dry-run] [--config <file>]
                                    register Scriptorium with Claude Desktop (then restart Claude)
@@ -86,6 +86,8 @@ Record options
   --duration <time>       stop after e.g. 90s, 45m, 1h30m of recorded time (default: until stopped)
   --mic <id|default|none> microphone (default: system default; none = system audio only)
   --no-system             do not capture system audio (microphone only)
+  --app <name.exe|pid>    take only this program's sound instead of all system audio (e.g. chrome.exe,
+                          zoom.exe; its child processes too). "scriptorium devices" lists candidates
   --audio-out <file.wav>  save the recording here instead (the .txt goes next to it)
   --no-audio              do not keep the recording
   --detach                start in the background, print the note id and return
@@ -101,7 +103,7 @@ Global options
 const COMMANDS = {
   transcribe: { values: TRANSCRIBE_VALUES, booleans: TRANSCRIBE_BOOLEANS },
   record: {
-    values: [...TRANSCRIBE_VALUES, 'duration', 'mic', 'audio-out'],
+    values: [...TRANSCRIBE_VALUES, 'duration', 'mic', 'app', 'audio-out'],
     booleans: [...TRANSCRIBE_BOOLEANS, 'system', 'audio', 'detach'],
   },
   stop: { values: ['id', 'timeout'], booleans: ['wait', 'all'] },

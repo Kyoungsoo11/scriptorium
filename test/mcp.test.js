@@ -120,3 +120,13 @@ test('mcp server answers initialize, tools/list, errors and notifications', asyn
   p.stdin.end();
   await new Promise(r => p.on('close', r));
 });
+
+test('MCP: start_recording passes app, and the tool documents it', () => {
+  const { recordArgs } = require('../src/mcp');
+  assert.deepEqual(recordArgs({ app: 'chrome.exe', mic: 'none' }), ['record', '--detach', '--mic', 'none', '--app', 'chrome.exe']);
+  assert.deepEqual(recordArgs({ app: 1234 }), ['record', '--detach', '--app', '1234']);
+  assert.deepEqual(recordArgs({ app: '' }), ['record', '--detach'], 'an empty app means all programs');
+  assert.deepEqual(recordArgs({ systemAudio: false }), ['record', '--detach', '--no-system']);
+  const props = TOOLS.find(t => t.name === 'scriptorium_start_recording').inputSchema.properties;
+  assert.equal(props.app.type, 'string');
+});
