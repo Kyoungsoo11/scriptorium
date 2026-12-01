@@ -2,7 +2,7 @@
 // Wrappers around scriptorium-core.exe (native/scriptorium-core.cpp): file decoding (Media Foundation), audio
 // capture (WASAPI), and a persistent whisper.cpp recognizer. Talks over pipes only.
 
-const { spawn, spawnSync } = require('node:child_process');
+const childProcess = require('node:child_process');
 const { EventEmitter } = require('node:events');
 
 /** Splits a byte stream into Float32Arrays, carrying partial samples over. */
@@ -40,7 +40,7 @@ function jsonLines(stream, onLine) {
 }
 
 function coreJson(env, command) {
-  const r = spawnSync(env.coreExe, [command], { encoding: 'utf8', windowsHide: true });
+  const r = childProcess.spawnSync(env.coreExe, [command], { encoding: 'utf8', windowsHide: true });
   if (r.status !== 0) throw new Error(`scriptorium-core ${command} failed: ${r.stderr || r.error?.message}`);
   return JSON.parse(r.stdout);
 }
@@ -64,7 +64,7 @@ function listApps(env) {
  */
 function decodeFile(env, file, { onInfo, onChunk }) {
   return new Promise((resolve, reject) => {
-    const p = spawn(env.coreExe, ['decode', file], { windowsHide: true });
+    const p = childProcess.spawn(env.coreExe, ['decode', file], { windowsHide: true });
     const fs = new FloatStream();
     let errors = [];
     let chain = Promise.resolve();
@@ -80,7 +80,9 @@ function decodeFile(env, file, { onInfo, onChunk }) {
       samples += arr.length;
       p.stdout.pause();
       chain = chain
-        .then(() => onChunk(arr, samples))
+        .then(() => {
+          if (!failed) return onChunk(arr, samples);
+        })
         .catch(e => {
           failed = e;
           p.kill();
@@ -116,7 +118,8 @@ class Capture extends EventEmitter {
 
   start() {
     return new Promise((resolve, reject) => {
-      this.proc = spawn(this.env.coreExe, this.args, { windowsHide: true });
+      this.proc = childProcess.spawn(this.env.coreExe, this.args, { windowsHide: true });
+      this.proc.stdin.on('error', () => {});
       const fs = new FloatStream();
       let started = false;
       let lastError = null;
@@ -174,13 +177,21 @@ class Whisper {
     this.args = args;
     this.pending = new Map();
     this.nextId = 1;
+    this.closed = false;
+    this.exitError = null;
   }
 
   start() {
     return new Promise((resolve, reject) => {
-      this.proc = spawn(this.env.coreExe, this.args, { windowsHide: true });
+      this.closed = false;
+      this.exitError = null;
+      this.proc = childProcess.spawn(this.env.coreExe, this.args, { windowsHide: true });
       let ready = false;
       let lastError = null;
+      const failPending = err => {
+        for (const job of this.pending.values()) job.reject(err);
+        this.pending.clear();
+      };
       jsonLines(this.proc.stderr, msg => {
         if (msg.event === 'ready') {
           ready = true;
@@ -195,12 +206,24 @@ class Whisper {
         if (msg.error) job.reject(new Error(msg.error));
         else job.resolve(msg);
       });
-      this.proc.on('error', reject);
+      this.proc.stdin.on('error', err => {
+        this.closed = true;
+        this.exitError = this.exitError || new Error(lastError || err.message);
+        if (!ready) reject(this.exitError);
+        failPending(this.exitError);
+      });
+      this.proc.on('error', err => {
+        this.closed = true;
+        this.exitError = this.exitError || err;
+        if (!ready) reject(this.exitError);
+        failPending(this.exitError);
+      });
       this.proc.on('close', code => {
+        this.closed = true;
         const err = new Error(lastError || `speech recognizer exited (${code})`);
-        if (!ready) reject(err);
-        for (const job of this.pending.values()) job.reject(err);
-        this.pending.clear();
+        if (!this.exitError || lastError) this.exitError = err;
+        if (!ready) reject(this.exitError);
+        failPending(this.exitError);
       });
     });
   }
@@ -210,17 +233,39 @@ class Whisper {
    * overrides the process language for this request only.
    */
   transcribe(samples, { offsetMs = 0, language } = {}) {
-    const id = this.nextId++;
     if (language && !/^[a-z]{2,3}$|^auto$/.test(language)) throw new Error(`bad language ${language}`);
+    if (
+      !this.proc ||
+      this.closed ||
+      this.proc.exitCode !== null ||
+      this.proc.signalCode !== null ||
+      this.proc.stdin.destroyed ||
+      !this.proc.stdin.writable
+    ) {
+      return Promise.reject(this.exitError || new Error('speech recognizer exited'));
+    }
+    const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      this.proc.stdin.write(`T ${id} ${Math.round(offsetMs)} ${samples.length}${language ? ` ${language}` : ''}\n`);
-      this.proc.stdin.write(Buffer.from(samples.buffer, samples.byteOffset, samples.byteLength));
+      try {
+        this.proc.stdin.write(`T ${id} ${Math.round(offsetMs)} ${samples.length}${language ? ` ${language}` : ''}\n`);
+        this.proc.stdin.write(Buffer.from(samples.buffer, samples.byteOffset, samples.byteLength));
+      } catch (err) {
+        this.pending.delete(id);
+        reject(this.exitError || err);
+      }
     });
   }
 
   close() {
-    if (this.proc && this.proc.exitCode === null) this.proc.stdin.end();
+    this.closed = true;
+    if (this.proc && this.proc.exitCode === null && !this.proc.stdin.destroyed) {
+      try {
+        this.proc.stdin.end();
+      } catch {
+        // ignore
+      }
+    }
   }
 }
 

@@ -2,6 +2,7 @@
 // Windows APIs and whisper.cpp:
 //
 //   scriptorium-core devices                       JSON list of audio endpoints
+//   scriptorium-core documents-dir                 user's Documents folder path (UTF-8)
 //   scriptorium-core decode <file>                 any audio/video file -> 16 kHz mono f32le on stdout
 //                                         (Media Foundation; first stderr line: {"duration":s})
 //   scriptorium-core apps                          JSON list of programs with an audio session
@@ -28,6 +29,8 @@
 #include <audiopolicy.h>
 #include <audioclientactivationparams.h>
 #include <tlhelp32.h>
+#include <shlobj.h>
+#include <knownfolders.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <mfapi.h>
 #include <mfidl.h>
@@ -43,6 +46,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -51,6 +55,8 @@
 #include "whisper.h"
 
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfreadwrite.lib")
 #pragma comment(lib, "mfuuid.lib")
@@ -120,6 +126,10 @@ static std::wstring exeDir() {
 
 template <class T> struct Com {
     T *p = nullptr;
+    Com() = default;
+    explicit Com(T *ptr) : p(ptr) {}
+    Com(const Com &) = delete;
+    Com &operator=(const Com &) = delete;
     ~Com() { if (p) p->Release(); }
     T **operator&() { return &p; }
     T *operator->() const { return p; }
@@ -245,11 +255,40 @@ static int cmdDevices() {
     return 0;
 }
 
+// ---- documents folder --------------------------------------------------------------------------
+
+// Reads the user's Documents folder using the same registry lookup as scriptorium-app.cpp,
+// falling back to SHGetKnownFolderPath so non-ASCII (e.g. Korean) paths are emitted as UTF-8.
+static int cmdDocumentsDir() {
+    wchar_t buf[MAX_PATH * 4]{};
+    DWORD size = sizeof buf;
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders", L"Personal",
+                     RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, nullptr, buf, &size) == ERROR_SUCCESS &&
+        buf[0]) {
+        std::string out = utf8(buf);
+        printf("%s\n", out.c_str());
+        return 0;
+    }
+    PWSTR known = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &known)) && known && known[0]) {
+        std::string out = utf8(known);
+        CoTaskMemFree(known);
+        printf("%s\n", out.c_str());
+        return 0;
+    }
+    if (known) CoTaskMemFree(known);
+    return fail("cannot determine Documents folder");
+}
+
 // ---- decode (Media Foundation) -----------------------------------------------------------------
 
 static int cmdDecode(const std::wstring &path) {
     HRESULT hr = MFStartup(MF_VERSION);
     if (FAILED(hr)) return fail("Media Foundation is not available", hr);
+    struct MfGuard {
+        ~MfGuard() { MFShutdown(); }
+    } mfGuard;
     Com<IMFSourceReader> reader;
     hr = MFCreateSourceReaderFromURL(path.c_str(), nullptr, &reader);
     if (FAILED(hr)) return fail("cannot open " + utf8(path), hr);
@@ -258,15 +297,19 @@ static int cmdDecode(const std::wstring &path) {
     if (FAILED(hr)) return fail("no audio track in " + utf8(path), hr);
 
     Com<IMFMediaType> want;
-    MFCreateMediaType(&want);
+    hr = MFCreateMediaType(&want);
+    if (FAILED(hr) || !want) return fail("cannot create audio media type", hr);
     want->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
     want->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float);
     hr = reader->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, want);
     if (FAILED(hr)) return fail("cannot decode the audio track (missing codec?)", hr);
     Com<IMFMediaType> cur;
-    reader->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, &cur);
+    hr = reader->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, &cur);
+    if (FAILED(hr) || !cur) return fail("cannot inspect decoded audio format", hr);
     UINT32 channels = MFGetAttributeUINT32(cur, MF_MT_AUDIO_NUM_CHANNELS, 1);
+    if (channels == 0) channels = 1;
     UINT32 rate = MFGetAttributeUINT32(cur, MF_MT_AUDIO_SAMPLES_PER_SECOND, SR);
+    if (rate == 0) rate = SR;
 
     PROPVARIANT dur;
     PropVariantInit(&dur);
@@ -287,10 +330,12 @@ static int cmdDecode(const std::wstring &path) {
         if (FAILED(hr)) return fail("decoding failed", hr);
         if (sample) {
             Com<IMFMediaBuffer> buf;
-            sample->ConvertToContiguousBuffer(&buf);
+            hr = sample->ConvertToContiguousBuffer(&buf);
+            if (FAILED(hr) || !buf) return fail("cannot read decoded audio buffer", hr);
             BYTE *data = nullptr;
             DWORD len = 0;
-            buf->Lock(&data, nullptr, &len);
+            hr = buf->Lock(&data, nullptr, &len);
+            if (FAILED(hr) || !data) return fail("cannot lock decoded audio buffer", hr);
             const float *f = (const float *)data;
             size_t frames = len / sizeof(float) / channels;
             mono.resize(frames);
@@ -309,7 +354,6 @@ static int cmdDecode(const std::wstring &path) {
     out.clear();
     rs.flush(out);
     writeSamples(out.data(), out.size());
-    MFShutdown();
     return 0;
 }
 
@@ -497,16 +541,25 @@ static DWORD resolveApp(const std::wstring &arg, std::wstring &exe, std::string 
 }
 
 // Completion of ActivateAudioInterfaceAsync, the only way to get a process-loopback client.
-// Lives on the caller's stack, which waits for it, so reference counting is a formality.
+// Heap-allocated with standard COM reference counting so COM worker threads remain safe even
+// after a wait timeout or right after SetEvent.
 class Activation : public IActivateAudioInterfaceCompletionHandler, public IAgileObject {
 public:
     HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HRESULT hr = E_FAIL;
     IAudioClient *client = nullptr;
-    ~Activation() { CloseHandle(done); }
-    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
-    ULONG STDMETHODCALLTYPE Release() override { return InterlockedDecrement(&ref_); }
+    ~Activation() {
+        if (client) client->Release();
+        if (done) CloseHandle(done);
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&ref_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = (ULONG)InterlockedDecrement(&ref_);
+        if (r == 0) delete this;
+        return r;
+    }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+        if (!out) return E_POINTER;
         if (iid == __uuidof(IUnknown) || iid == __uuidof(IActivateAudioInterfaceCompletionHandler))
             *out = static_cast<IActivateAudioInterfaceCompletionHandler *>(this);
         else if (iid == __uuidof(IAgileObject))
@@ -525,7 +578,7 @@ public:
         if (SUCCEEDED(hr)) hr = ahr;
         if (SUCCEEDED(hr) && u) hr = u->QueryInterface(IID_PPV_ARGS(&client));
         if (u) u->Release();
-        SetEvent(done);
+        if (done) SetEvent(done);
         return S_OK;
     }
 
@@ -542,14 +595,16 @@ static HRESULT activateProcessLoopback(DWORD pid, IAudioClient **client) {
     pv.vt = VT_BLOB;
     pv.blob.cbSize = sizeof ap;
     pv.blob.pBlobData = (BYTE *)&ap;
-    Activation done;
+    Com<Activation> done(new Activation());
+    if (!done->done) return HRESULT_FROM_WIN32(GetLastError());
     Com<IActivateAudioInterfaceAsyncOperation> op;
     HRESULT hr = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, __uuidof(IAudioClient), &pv,
-                                             &done, &op);
+                                             done.p, &op);
     if (FAILED(hr)) return hr;
-    if (WaitForSingleObject(done.done, 10000) != WAIT_OBJECT_0) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-    if (FAILED(done.hr)) return done.hr;
-    *client = done.client;
+    if (WaitForSingleObject(done->done, 10000) != WAIT_OBJECT_0) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    if (FAILED(done->hr)) return done->hr;
+    *client = done->client;
+    done->client = nullptr;
     return S_OK;
 }
 
@@ -563,7 +618,7 @@ struct Source {
     int channels = 1;
     bool isFloat = true;
     int bits = 32;
-    Resampler *rs = nullptr;  // only when the device would not convert for us
+    std::unique_ptr<Resampler> rs;  // only when the device would not convert for us
     std::deque<float> q;
     bool alive = false;
     Com<IAudioEndpointVolume> vol;  // for the microphone's mute flag; null for loopback
@@ -630,7 +685,7 @@ struct Source {
             isFloat = mix->wFormatTag == WAVE_FORMAT_IEEE_FLOAT ||
                       (mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
                        ((WAVEFORMATEXTENSIBLE *)mix)->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
-            rs = new Resampler((int)mix->nSamplesPerSec, SR);
+            rs = std::make_unique<Resampler>((int)mix->nSamplesPerSec, SR);
             hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags | (process ? AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM : 0),
                                     2000000, 0, mix, nullptr);
             CoTaskMemFree(mix);
@@ -737,13 +792,13 @@ static int cmdCapture(const std::wstring &micArg, bool useSystem, const std::wst
          ",\"system\":" + (useSystem && !appPid ? jstr(sysName) : std::string("null")) + ",\"app\":" + appJson +
          ",\"microphoneMuted\":" + (useMic ? jmuted(mic.muted) : std::string("null")) + "}");
 
-    std::atomic<bool> stop{false};
-    std::thread watcher([&] {
+    auto stop = std::make_shared<std::atomic<bool>>(false);
+    std::thread watcher([stop] {
         char line[64];
         while (fgets(line, sizeof line, stdin)) {
             if (strncmp(line, "stop", 4) == 0) break;
         }
-        stop = true;
+        *stop = true;
     });
     watcher.detach();
 
@@ -754,7 +809,7 @@ static int cmdCapture(const std::wstring &micArg, bool useSystem, const std::wst
     mic.lastSignal = start;
     unsigned long long emitted = 0;
     std::vector<float> out;
-    while (!stop) {
+    while (!*stop) {
         Sleep(10);
         ULONGLONG now = GetTickCount64();
         if (now - lastCheck >= 1000) {
@@ -780,7 +835,10 @@ static int cmdCapture(const std::wstring &micArg, bool useSystem, const std::wst
                 }
             }
         }
-        if (useMic && !mic.poll()) return fail("the microphone stopped (device removed?)");
+        if (useMic && !mic.poll()) {
+            if (appProc) CloseHandle(appProc);
+            return fail("the microphone stopped (device removed?)");
+        }
         if (useSystem && appPid && !sys.poll()) {
             // Keep the clock running on silence, as for a closed program.
             logj("{\"warning\":\"the program's sound stopped arriving; recording silence for it\"}");
@@ -788,7 +846,10 @@ static int cmdCapture(const std::wstring &micArg, bool useSystem, const std::wst
         } else if (useSystem && !sys.poll()) {
             logj("{\"warning\":\"system audio stopped, continuing with the microphone\"}");
             useSystem = false;
-            if (!useMic) return fail("system audio stopped");
+            if (!useMic) {
+                if (appProc) CloseHandle(appProc);
+                return fail("system audio stopped");
+            }
         }
         out.clear();
         if (useMic) {
@@ -864,8 +925,9 @@ static int cmdWhisper(const std::wstring &model, const std::string &lang, int th
     cp.flash_attn = useGpu;
     whisper_context *ctx = whisper_init_with_params(&loader, cp);
     if (!ctx) return fail("cannot load model " + utf8(model));
+    const char *sysInfo = whisper_print_system_info();
     logj("{\"event\":\"ready\",\"multilingual\":" + std::string(whisper_is_multilingual(ctx) ? "true" : "false") +
-         ",\"system\":" + jstr(whisper_print_system_info()) + "}");
+         ",\"system\":" + jstr(sysInfo ? sysInfo : "") + "}");
 
     std::vector<float> pcm;
     char line[256];
@@ -898,7 +960,8 @@ static int cmdWhisper(const std::wstring &model, const std::string &lang, int th
         if (whisper_full(ctx, p, pcm.data(), (int)pcm.size()) != 0) {
             out += ",\"error\":\"recognition failed\"}";
         } else {
-            out += ",\"lang\":" + jstr(whisper_lang_str(whisper_full_lang_id(ctx))) + ",\"segments\":[";
+            const char *langStr = whisper_lang_str(whisper_full_lang_id(ctx));
+            out += ",\"lang\":" + jstr(langStr ? langStr : "") + ",\"segments\":[";
             int ns = whisper_full_n_segments(ctx);
             for (int i = 0; i < ns; i++) {
                 long long t0 = whisper_full_get_segment_t0(ctx, i) * 10 + offsetMs;
@@ -916,7 +979,8 @@ static int cmdWhisper(const std::wstring &model, const std::string &lang, int th
                 snprintf(b, sizeof b,
                          "{\"start\":%lld,\"end\":%lld,\"tokStart\":%lld,\"tokEnd\":%lld,\"noSpeech\":%.3f,\"text\":", t0,
                          t1, k0, k1, whisper_full_get_segment_no_speech_prob(ctx, i));
-                out += std::string(i ? "," : "") + b + jstr(whisper_full_get_segment_text(ctx, i)) + "}";
+                const char *segText = whisper_full_get_segment_text(ctx, i);
+                out += std::string(i ? "," : "") + b + jstr(segText ? segText : "") + "}";
             }
             out += "]}";
         }
@@ -933,7 +997,7 @@ int wmain(int argc, wchar_t **argv) {
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stdin), _O_BINARY);
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    if (argc < 2) return fail("usage: scriptorium-core devices | apps | decode <file> | capture [...] | whisper --model <file> [...]");
+    if (argc < 2) return fail("usage: scriptorium-core devices | apps | documents-dir | decode <file> | capture [...] | whisper --model <file> [...]");
     std::wstring cmd = argv[1];
     auto opt = [&](const wchar_t *name, const std::wstring &def) {
         for (int i = 2; i + 1 < argc; i++)
@@ -946,6 +1010,7 @@ int wmain(int argc, wchar_t **argv) {
         return false;
     };
     if (cmd == L"devices") return cmdDevices();
+    if (cmd == L"documents-dir") return cmdDocumentsDir();
     if (cmd == L"decode") return argc < 3 ? fail("decode needs a file") : cmdDecode(argv[2]);
     if (cmd == L"apps") return cmdApps();
     if (cmd == L"capture") {

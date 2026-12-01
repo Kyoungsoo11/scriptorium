@@ -130,3 +130,96 @@ test('MCP: start_recording passes app, and the tool documents it', () => {
   const props = TOOLS.find(t => t.name === 'scriptorium_start_recording').inputSchema.properties;
   assert.equal(props.app.type, 'string');
 });
+
+test('MCP: envArgs and child CLI invocations propagate --data-dir, --models-dir, --whisper-model and --native', async () => {
+  const { envArgs } = require('../src/mcp');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptorium-mcp-env-'));
+  const homeDir = path.join(root, 'ignored-home');
+  const dataDir = path.join(root, 'custom-data');
+  const modelsDir = path.join(root, 'custom-models');
+  const whisperModel = path.join(root, 'custom-whisper.bin');
+  const nativeDir = path.join(root, 'custom-native');
+  const audioFile = path.join(root, 'sample.wav');
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.writeFileSync(audioFile, 'not-real-wav');
+
+  try {
+    assert.deepEqual(envArgs({ dataDir, modelsDir, whisperModel, nativeDir }), [
+      '--data-dir',
+      dataDir,
+      '--models-dir',
+      modelsDir,
+      '--whisper-model',
+      whisperModel,
+      '--native',
+      nativeDir,
+    ]);
+    assert.deepEqual(envArgs({}), []);
+
+    const p = spawn(
+      process.execPath,
+      [
+        path.join(__dirname, '..', 'bin', 'scriptorium.js'),
+        'mcp',
+        '--data-dir',
+        dataDir,
+        '--models-dir',
+        modelsDir,
+        '--whisper-model',
+        whisperModel,
+        '--native',
+        nativeDir,
+      ],
+      { env: { ...process.env, SCRIPTORIUM_HOME: homeDir, SCRIPTORIUM_NO_GUI: '1' } },
+    );
+    const replies = new Map();
+    const lines = readline.createInterface({ input: p.stdout });
+    lines.on('line', l => {
+      const m = JSON.parse(l);
+      replies.get(m.id)?.(m);
+    });
+    const rpc = (id, method, params) =>
+      new Promise(resolve => {
+        replies.set(id, resolve);
+        p.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      });
+
+    await rpc(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {} });
+
+    // scriptorium_start_recording calls runCli() -> child should use custom --native / --whisper-model / --models-dir / --data-dir
+    const rec = await rpc(2, 'tools/call', { name: 'scriptorium_start_recording', arguments: { title: 'mcp-env-test' } });
+    assert.equal(rec.result.isError, true);
+    const recMsg = rec.result.content[0].text;
+    assert.ok(recMsg.includes(path.join(nativeDir, 'scriptorium-core.exe')), recMsg);
+    assert.ok(recMsg.includes(whisperModel), recMsg);
+    assert.ok(recMsg.includes(path.join(modelsDir, 'silero_vad.onnx')), recMsg);
+
+    // scriptorium_transcribe_file calls startJob() -> job & log land in custom dataDir, referencing custom native/models
+    const tr = await rpc(3, 'tools/call', { name: 'scriptorium_transcribe_file', arguments: { path: audioFile } });
+    assert.equal(tr.result.isError, undefined);
+    const job = JSON.parse(tr.result.content[0].text);
+    assert.ok(fs.existsSync(path.join(dataDir, 'run', 'jobs', `${job.jobId}.json`)));
+    assert.equal(fs.existsSync(path.join(homeDir, 'run')), false, 'must not write to SCRIPTORIUM_HOME when --data-dir is set');
+
+    // Wait briefly for the detached transcribe child to write its failure into job log
+    const deadline = Date.now() + 10000;
+    let status;
+    while (Date.now() < deadline) {
+      const check = await rpc(100 + Math.floor(Math.random() * 10000), 'tools/call', {
+        name: 'scriptorium_get_job',
+        arguments: { jobId: job.jobId },
+      });
+      status = JSON.parse(check.result.content[0].text);
+      if (status.status !== 'running') break;
+      await new Promise(r => setTimeout(r, 100));
+    }
+    assert.equal(status.status, 'failed');
+    assert.ok(status.error.includes(path.join(nativeDir, 'scriptorium-core.exe')), status.error);
+    assert.ok(status.error.includes(whisperModel), status.error);
+
+    p.stdin.end();
+    await new Promise(r => p.on('close', r));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

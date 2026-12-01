@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { parseArgs, parseDuration } = require('../src/args');
+const { parseArgs, stripFlags, parseDuration } = require('../src/args');
 const { toAltEntries, fromAltEntries, render, clock } = require('../src/format');
 const { WavWriter } = require('../src/audio');
 const { Store } = require('../src/store');
@@ -19,6 +19,10 @@ test('parseArgs handles values, flags, negations and positionals', () => {
   assert.deepEqual(positionals, ['a.mp3', 'b.wav']);
   assert.throws(() => parseArgs(['--nope'], {}), /Unknown option/);
   assert.throws(() => parseArgs(['--lang'], { values: ['lang'] }), /needs a value/);
+  assert.deepEqual(
+    stripFlags(['--title', '--detach', '--detach=true', '--no-stream', '--stream=yes', '--', '--detach'], ['detach', 'stream'], ['title']),
+    ['--title', '--detach', '--', '--detach'],
+  );
 });
 
 test('parseDuration', () => {

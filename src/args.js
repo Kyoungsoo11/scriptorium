@@ -38,6 +38,39 @@ function parseArgs(argv, spec) {
   return { opts, positionals };
 }
 
+/**
+ * Removes boolean flags (--flag, --flag=..., --no-flag, --no-flag=...) from argv while keeping
+ * values passed to valueOptions (e.g. `--title --detach`) and anything after `--` intact.
+ * @param {string[]} argv
+ * @param {string[]} flags
+ * @param {string[]} [valueOptions]
+ */
+function stripFlags(argv, flags, valueOptions = []) {
+  const drop = new Set(flags);
+  const values = new Set(valueOptions);
+  const out = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--') {
+      out.push(...argv.slice(i));
+      break;
+    }
+    if (!arg.startsWith('--') || arg === '-') {
+      out.push(arg);
+      continue;
+    }
+    const [key, inline] = arg.slice(2).split(/=(.*)/s);
+    if (drop.has(key) || (key.startsWith('no-') && drop.has(key.slice(3)))) {
+      continue;
+    }
+    out.push(arg);
+    if (inline === undefined && values.has(key) && i + 1 < argv.length) {
+      out.push(argv[++i]);
+    }
+  }
+  return out;
+}
+
 /** "90", "90s", "15m", "1h30m", "1:30:00" → seconds. */
 function parseDuration(text) {
   const s = String(text).trim();
@@ -48,4 +81,4 @@ function parseDuration(text) {
   return Number(m[1] || 0) * 3600 + Number(m[2] || 0) * 60 + Number(m[3] || 0);
 }
 
-module.exports = { parseArgs, parseDuration };
+module.exports = { parseArgs, stripFlags, parseDuration };

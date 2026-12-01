@@ -9,17 +9,20 @@
 const { resolveEnv } = require('./env');
 const { UsageError } = require('./store');
 const { parseArgs } = require('./args');
-const { printJson } = require('./commands/common');
+const {
+  GLOBAL_VALUES,
+  GLOBAL_BOOLEANS,
+  TRANSCRIBE_VALUES,
+  TRANSCRIBE_BOOLEANS,
+  RECORD_VALUES,
+  RECORD_BOOLEANS,
+  printJson,
+} = require('./commands/common');
 const { cmdTranscribe } = require('./commands/transcribe');
 const { cmdRecord, cmdStop, setPaused, recordingStatus } = require('./commands/record');
 const { cmdNotes, cmdSpeakers } = require('./commands/notes');
 const { cmdClean } = require('./commands/clean');
 const { withTrayApp, cmdApp, cmdDevices, cmdDoctor, VERSION } = require('./commands/setup');
-
-const GLOBAL_VALUES = ['data-dir', 'models-dir', 'whisper-model', 'native', 'log-file'];
-const GLOBAL_BOOLEANS = ['quiet', 'help'];
-const TRANSCRIBE_VALUES = ['lang', 'prompt', 'backend', 'gpu', 'threads', 'beam', 'speakers', 'vad-threshold', 'title', 'format', 'out', 'output-dir'];
-const TRANSCRIBE_BOOLEANS = ['diarize', 'save', 'stream', 'text', 'overwrite'];
 
 const HELP = `Scriptorium ${VERSION} - offline lecture/meeting transcription (no server, no account)
 
@@ -103,8 +106,8 @@ Global options
 const COMMANDS = {
   transcribe: { values: TRANSCRIBE_VALUES, booleans: TRANSCRIBE_BOOLEANS },
   record: {
-    values: [...TRANSCRIBE_VALUES, 'duration', 'mic', 'app', 'audio-out'],
-    booleans: [...TRANSCRIBE_BOOLEANS, 'system', 'audio', 'detach'],
+    values: RECORD_VALUES,
+    booleans: RECORD_BOOLEANS,
   },
   stop: { values: ['id', 'timeout'], booleans: ['wait', 'all'] },
   pause: { values: ['id'], booleans: ['all'] },

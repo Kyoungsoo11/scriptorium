@@ -95,17 +95,21 @@ class TranscriptionRun {
 
   /** Feeds 16 kHz mono audio. In file mode, resolves when the recognizer has room for more. */
   async feed(samples) {
+    if (this.error) throw this.error;
     this.fedSamples += samples.length;
     if (this.separates) this.audio.push(samples);
     for (const region of this.detector.push(samples)) {
       for (const chunk of this.packer.add(region)) this.submit(chunk);
     }
-    while (!this.live && this.inFlight.size >= MAX_IN_FLIGHT) await Promise.race(this.inFlight);
+    while (!this.live && this.inFlight.size >= MAX_IN_FLIGHT) {
+      await Promise.race(this.inFlight);
+      if (this.error) throw this.error;
+    }
   }
 
   liveFlush() {
     const speech = this.packer.speechSeconds;
-    if (!speech) return;
+    if (!speech || this.error) return;
     const waited = Date.now() - this.packer.firstAddedAt;
     if (speech >= LIVE_FULL_S || (!this.detector.speaking && speech >= LIVE_PAUSE_FLUSH_S) || waited >= LIVE_MAX_WAIT_MS) {
       this.submit(this.packer.take());
@@ -113,7 +117,7 @@ class TranscriptionRun {
   }
 
   submit(chunk) {
-    if (!chunk) return;
+    if (!chunk || this.error) return;
     const job = this.whisper
       .transcribe(chunk.audio, chunk.retry ? { language: 'auto' } : {})
       .then(reply => {

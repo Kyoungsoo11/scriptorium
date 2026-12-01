@@ -209,10 +209,21 @@ const TOOLS = [
 
 class ToolError extends Error {}
 
+/** Global options from resolved env so detached/child CLIs target the same folders and binaries. */
+function envArgs(env) {
+  if (!env) return [];
+  const out = [];
+  if (env.dataDir) out.push('--data-dir', env.dataDir);
+  if (env.modelsDir) out.push('--models-dir', env.modelsDir);
+  if (env.whisperModel) out.push('--whisper-model', env.whisperModel);
+  if (env.nativeDir) out.push('--native', env.nativeDir);
+  return out;
+}
+
 /** Runs `scriptorium <args>` and returns { code, stdout, stderr }. */
-function runCli(args, { timeoutMs = 120000 } = {}) {
+function runCli(args, { env, timeoutMs = 120000 } = {}) {
   return new Promise((resolve, reject) => {
-    const p = spawn(process.execPath, [CLI, ...args, '--quiet'], { windowsHide: true });
+    const p = spawn(process.execPath, [CLI, ...args, ...envArgs(env), '--quiet'], { windowsHide: true });
     let stdout = '';
     let stderr = '';
     p.stdout.setEncoding('utf8').on('data', d => (stdout += d));
@@ -291,7 +302,7 @@ function startJob(env, a) {
   const out = fs.openSync(path.join(dir, `${id}.out`), 'w');
   const log = fs.openSync(path.join(dir, `${id}.log`), 'w');
   // Detached: the job outlives this server (Claude Desktop may restart it).
-  const child = spawn(process.execPath, [CLI, 'transcribe', file, ...transcribeArgs(a)], {
+  const child = spawn(process.execPath, [CLI, 'transcribe', file, ...envArgs(env), ...transcribeArgs(a)], {
     detached: true,
     stdio: ['ignore', out, log],
     windowsHide: true,
@@ -386,7 +397,7 @@ async function callTool(env, name, a = {}) {
     case 'scriptorium_get_job':
       return a.jobId ? readJob(env, a.jobId) : { jobs: listJobs(env) };
     case 'scriptorium_start_recording':
-      return cliJson(recordArgs(a), { timeoutMs: 120000 });
+      return cliJson(recordArgs(a), { env, timeoutMs: 120000 });
     case 'scriptorium_control_recording': {
       need(a, 'action');
       const target = { id: a.noteId ? String(a.noteId) : undefined };
@@ -508,4 +519,4 @@ function serve(opts = {}) {
   return new Promise(resolve => rl.on('close', resolve));
 }
 
-module.exports = { serve, TOOLS, callTool, readJob, transcribeArgs, recordArgs };
+module.exports = { serve, TOOLS, callTool, readJob, transcribeArgs, recordArgs, envArgs };

@@ -8,7 +8,7 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 
 const { UsageError } = require('../store');
-const { parseDuration } = require('../args');
+const { parseDuration, stripFlags } = require('../args');
 const { WavWriter, rms } = require('../audio');
 const { Capture } = require('../native');
 const { TranscriptionRun } = require('../transcriber');
@@ -16,6 +16,8 @@ const { fromAltEntries } = require('../format');
 const { writeJsonAtomic, writeFinished } = require('../activity');
 const { outputDir, recordingPaths, checkNames, takenNames, defaultTitle } = require('../output');
 const {
+  GLOBAL_VALUES,
+  RECORD_VALUES,
   makeLog,
   printJson,
   openStore,
@@ -31,6 +33,13 @@ const {
 } = require('./common');
 
 const CLI = path.join(__dirname, '..', '..', 'bin', 'scriptorium.js');
+const DETACH_STRIP_FLAGS = ['detach', 'stream'];
+const RECORD_VALUE_OPTIONS = [...GLOBAL_VALUES, ...RECORD_VALUES];
+
+/** Removes --detach/--stream flags for the child recorder without touching option values (e.g. `--title --detach`). */
+function detachArgs(argv = []) {
+  return stripFlags(argv, DETACH_STRIP_FLAGS, RECORD_VALUE_OPTIONS);
+}
 
 /** Seconds actually recorded so far (pauses left out), from a recording's state file. */
 function recordedSeconds(s, now = Date.now()) {
@@ -161,7 +170,7 @@ async function cmdRecordDetached(env, opts, argv) {
   requireModels(env, options);
   fs.mkdirSync(env.runDir, { recursive: true });
   const logFile = opts['log-file'] ? path.resolve(opts['log-file']) : path.join(env.runDir, `record-${Date.now()}.log`);
-  const args = ['record', ...argv.filter(a => a !== '--detach' && a !== '--stream')];
+  const args = ['record', ...detachArgs(argv)];
   const fd = fs.openSync(logFile, 'a');
   const child = spawn(process.execPath, [CLI, ...args], { detached: true, stdio: ['ignore', fd, fd], windowsHide: true });
   child.unref();
@@ -231,226 +240,273 @@ async function cmdRecord(env, opts, argv) {
   for (const p of [paths.wav, paths.txt].filter(Boolean)) fs.mkdirSync(path.dirname(p), { recursive: true });
   if (paths.txt) fs.writeFileSync(paths.txt, '');
   const store = opts.save === false ? null : openStore(env);
-  const stream = streamer(opts);
-
-  const app = opts.app !== undefined ? String(opts.app).trim() : null;
-  const capture = new Capture(env, { mic: opts.mic || 'default', system: opts.system !== false, app });
-  const run = new TranscriptionRun({
-    env,
-    store,
-    note: { title, type: 'recording' },
-    options,
-    log,
-    onEvent: stream || undefined,
-    textPath: paths.txt,
-  });
   try {
-    await run.start();
-  } catch (err) {
-    store?.close();
-    throw await run.fail(err);
-  }
+    const stream = streamer(opts);
 
-  fs.mkdirSync(env.runDir, { recursive: true });
-  const id = run.note?.id ?? `nosave-${process.pid}`;
-  const statePath = path.join(env.runDir, `recording-${id}.json`);
-  const stopFile = path.join(env.runDir, `recording-${id}.stop`);
-  const pauseFile = path.join(env.runDir, `recording-${id}.pause`);
-  fs.rmSync(pauseFile, { force: true });
-  const wav = paths.wav ? new WavWriter(paths.wav) : null;
-  if (paths.txt) run.attachFile('text', paths.txt, { format: 'timed' });
-
-  let stopReason = null;
-  let resolveStop;
-  const stopped = new Promise(r => (resolveStop = r));
-  const stop = reason => {
-    if (!stopReason) {
-      stopReason = reason;
-      resolveStop();
-    }
-  };
-
-  // Pausing cuts the paused span out: nothing reaches the wav or the recognizer, so the file and
-  // the transcript times count recorded time only.
-  let paused = false;
-  let pausedAt = null;
-  let pausedMs = 0;
-  let lastText = '';
-
-  let level = { sum: 0, n: 0 };
-  capture.on('data', samples => {
-    if (paused) return;
-    wav?.write(samples);
-    run.feed(samples);
-    level.sum += rms(samples);
-    level.n++;
-  });
-  capture.on('warning', m => log(`warning: ${m}`));
-
-  // Mute / digital-silence state, kept in the state file so `status` (and the MCP tools) can show it.
-  // The tray app reads this file too; phase turns "finishing" once the recording was told to stop.
-  // app: the one program recorded instead of all system audio ({ pid, exe, name }), or null.
-  const audioState = { microphoneMuted: null, microphoneSilent: false, app: null, appExited: false };
-  let stateReady = false;
-  let phase = 'recording';
-  // Never throws: it runs inside capture event handlers, and a failed status update must not stop
-  // the recording (writeJsonAtomic already retries while a reader holds the file).
-  const writeState = () => {
-    if (!stateReady) return;
-    const warnings = audioWarnings(audioState);
+    const app = opts.app !== undefined ? String(opts.app).trim() : null;
+    const capture = new Capture(env, { mic: opts.mic || 'default', system: opts.system !== false, app });
+    const run = new TranscriptionRun({
+      env,
+      store,
+      note: { title, type: 'recording' },
+      options,
+      log,
+      onEvent: stream || undefined,
+      textPath: paths.txt,
+    });
     try {
-      writeJsonAtomic(statePath, {
-        kind: 'recording',
-        phase,
-        pid: process.pid,
-        noteId: run.note?.id ?? null,
-        title,
-        startedAt: startedAt.toISOString(),
-        // recorded time = now - startedAt - pausedMs - (now - pausedAt while paused)
-        paused,
-        pausedAt: pausedAt ? new Date(pausedAt).toISOString() : null,
-        pausedMs,
-        audioPath: wav?.file ?? null,
-        textPath: paths.txt,
-        lastText,
-        duration,
-        audio: audioState,
-        ...(warnings.length ? { warnings } : {}),
-      });
-    } catch (e) {
-      log(`warning: could not update ${statePath}: ${e.message}`);
-    }
-  };
-  const finished = (ok, extra) =>
-    writeFinished(env, { kind: 'recording', id, title, ok, noteId: run.note?.id ?? null, ...extra });
-  const followPause = want => {
-    if (want === paused || phase !== 'recording') return;
-    paused = want;
-    if (want) pausedAt = Date.now();
-    else {
-      pausedMs += Date.now() - pausedAt;
-      pausedAt = null;
-    }
-    log(want ? 'paused' : 'resumed');
-    writeState();
-  };
-  capture.on('started', msg => {
-    audioState.microphoneMuted = msg.microphoneMuted ?? null;
-    audioState.app = msg.app ?? null;
-    if (msg.app) log(`recording only the sound of ${msg.app.name} (${msg.app.exe}, pid ${msg.app.pid})`);
-    for (const w of audioWarnings(audioState)) log(`warning: ${w}`);
-  });
-  capture.on('audio-state', msg => {
-    if (msg.event === 'mute') {
-      audioState.microphoneMuted = msg.muted;
-      log(`${msg.source} ${msg.muted ? 'muted' : 'unmuted'}`);
-    } else if (msg.event === 'app-exited') {
-      audioState.appExited = true;
-      log(`warning: ${appExitedWarning(msg.exe)}`);
-    } else if (msg.event === 'silent') {
-      audioState.microphoneSilent = msg.silent;
-      log(msg.silent ? `warning: ${SILENT_WARNING}` : 'microphone signal is back');
-    }
-    writeState();
-  });
-  capture.on('error', e => {
-    log(`capture error: ${e.message}`);
-    stop('error');
-  });
-
-  const onSignal = () => stop('signal');
-  process.on('SIGINT', onSignal);
-  process.on('SIGTERM', onSignal);
-  process.on('SIGBREAK', onSignal);
-  const timers = [];
-  timers.push(
-    setInterval(() => {
-      if (fs.existsSync(stopFile)) stop('stop');
-      followPause(fs.existsSync(pauseFile));
-      // --duration counts recorded time, so a pause does not eat into it
-      if (duration && run.fedSeconds >= duration) stop('duration');
-    }, 250),
-  );
-  timers.push(
-    setInterval(() => {
-      const last = run.segments[run.segments.length - 1];
-      const text = last ? last.text.trim().slice(0, 300) : '';
-      if (text !== lastText) {
-        lastText = text;
-        writeState();
-      }
-    }, 1000),
-  );
-  timers.push(
-    setInterval(() => {
-      const avg = level.n ? level.sum / level.n : 0;
-      level = { sum: 0, n: 0 };
-      log(`recording ${Math.round(run.fedSeconds)} s${paused ? ' (paused)' : ''}, ${run.segments.length} segments, level ${avg.toFixed(3)}`);
-    }, 10_000),
-  );
-
-  try {
-    try {
-      await capture.start();
+      await run.start();
     } catch (err) {
-      timers.forEach(t => clearTimeout(t));
-      wav?.close();
-      if (wav) fs.rmSync(wav.file, { force: true });  // nothing was recorded
-      store?.close();
-      finished(false, { error: err.message });
       throw await run.fail(err);
     }
-    stateReady = true;
-    writeState();
-    log(`recording "${title}" (${options.threads ?? 'default'} threads)${duration ? ` for ${duration} s` : ''}; stop with "scriptorium stop" or Ctrl+C`);
-    await stopped;
-    log(`stopping (${stopReason})`);
-    phase = 'finishing';
-    writeState();
-  } finally {
-    timers.forEach(t => clearTimeout(t));
-    await capture.stop();
-    stateReady = false;
-  }
 
-  try {
-    const audio = wav?.close() ?? null;
-    if (audio)
-      run.attachFile('recording', audio.path, {
-        seconds: audio.seconds,
-        sampleRate: 16000,
-        format: 'wav',
-        ...(audioState.app ? { app: { exe: audioState.app.exe, name: audioState.app.name } } : {}),
-      });
-    log('finishing the transcript');
-    const result = await run.finish();
-    result.audioPath = audio?.path ?? null;
-    result.textPath = paths.txt;
-    result.startedAt = startedAt.toISOString();
-    result.pausedSeconds = Math.round((pausedMs + (pausedAt ? Date.now() - pausedAt : 0)) / 1000);
-    result.stopReason = stopReason;
-    if (audioState.app) result.app = { exe: audioState.app.exe, name: audioState.app.name, exited: audioState.appExited };
-    deliver(result, opts, { stream, title });
-    // A capture error still saves what was recorded, but the notice should say it went wrong.
-    finished(stopReason !== 'error', {
-      audioPath: result.audioPath,
-      textPath: result.textPath,
-      ...(stopReason === 'error' ? { error: 'audio capture failed; what was recorded until then is saved' } : {}),
+    let id;
+    let statePath;
+    let stopFile;
+    let pauseFile;
+    let wav = null;
+    try {
+      fs.mkdirSync(env.runDir, { recursive: true });
+      id = run.note?.id ?? `nosave-${process.pid}`;
+      statePath = path.join(env.runDir, `recording-${id}.json`);
+      stopFile = path.join(env.runDir, `recording-${id}.stop`);
+      pauseFile = path.join(env.runDir, `recording-${id}.pause`);
+      fs.rmSync(pauseFile, { force: true });
+      wav = paths.wav ? new WavWriter(paths.wav) : null;
+      if (paths.txt) run.attachFile('text', paths.txt, { format: 'timed' });
+    } catch (err) {
+      try {
+        wav?.close();
+      } catch {
+        // best effort
+      }
+      if (wav) fs.rmSync(wav.file, { force: true });
+      throw await run.fail(err);
+    }
+
+    let stopReason = null;
+    let resolveStop;
+    const stopped = new Promise(r => (resolveStop = r));
+    const stop = reason => {
+      if (!stopReason) {
+        stopReason = reason;
+        resolveStop();
+      }
+    };
+
+    // Pausing cuts the paused span out: nothing reaches the wav or the recognizer, so the file and
+    // the transcript times count recorded time only.
+    let paused = false;
+    let pausedAt = null;
+    let pausedMs = 0;
+    let lastText = '';
+
+    let dataError = null;
+    const failData = (label, err) => {
+      if (!dataError) {
+        dataError = err;
+        log(`${label}: ${err.message}`);
+      }
+      stop('error');
+    };
+    let level = { sum: 0, n: 0 };
+    capture.on('data', samples => {
+      if (paused || dataError) return;
+      if (wav) {
+        try {
+          wav.write(samples);
+        } catch (err) {
+          failData('wav write error', err);
+          return;
+        }
+      }
+      try {
+        Promise.resolve(run.feed(samples)).catch(err => failData('transcription error', err));
+      } catch (err) {
+        failData('transcription error', err);
+        return;
+      }
+      level.sum += rms(samples);
+      level.n++;
     });
-    if (stopReason === 'error') process.exitCode = 1;
-  } catch (err) {
-    finished(false, { error: err.message });
-    throw await run.fail(err);
+    capture.on('warning', m => log(`warning: ${m}`));
+
+    // Mute / digital-silence state, kept in the state file so `status` (and the MCP tools) can show it.
+    // The tray app reads this file too; phase turns "finishing" once the recording was told to stop.
+    // app: the one program recorded instead of all system audio ({ pid, exe, name }), or null.
+    const audioState = { microphoneMuted: null, microphoneSilent: false, app: null, appExited: false };
+    let stateReady = false;
+    let phase = 'recording';
+    // Never throws: it runs inside capture event handlers, and a failed status update must not stop
+    // the recording (writeJsonAtomic already retries while a reader holds the file).
+    const writeState = () => {
+      if (!stateReady) return;
+      const warnings = audioWarnings(audioState);
+      try {
+        writeJsonAtomic(statePath, {
+          kind: 'recording',
+          phase,
+          pid: process.pid,
+          noteId: run.note?.id ?? null,
+          title,
+          startedAt: startedAt.toISOString(),
+          // recorded time = now - startedAt - pausedMs - (now - pausedAt while paused)
+          paused,
+          pausedAt: pausedAt ? new Date(pausedAt).toISOString() : null,
+          pausedMs,
+          audioPath: wav?.file ?? null,
+          textPath: paths.txt,
+          lastText,
+          duration,
+          audio: audioState,
+          ...(warnings.length ? { warnings } : {}),
+        });
+      } catch (e) {
+        log(`warning: could not update ${statePath}: ${e.message}`);
+      }
+    };
+    const finished = (ok, extra) =>
+      writeFinished(env, { kind: 'recording', id, title, ok, noteId: run.note?.id ?? null, ...extra });
+    const followPause = want => {
+      if (want === paused || phase !== 'recording') return;
+      paused = want;
+      if (want) pausedAt = Date.now();
+      else {
+        pausedMs += Date.now() - pausedAt;
+        pausedAt = null;
+      }
+      log(want ? 'paused' : 'resumed');
+      writeState();
+    };
+    capture.on('started', msg => {
+      audioState.microphoneMuted = msg.microphoneMuted ?? null;
+      audioState.app = msg.app ?? null;
+      if (msg.app) log(`recording only the sound of ${msg.app.name} (${msg.app.exe}, pid ${msg.app.pid})`);
+      for (const w of audioWarnings(audioState)) log(`warning: ${w}`);
+    });
+    capture.on('audio-state', msg => {
+      if (msg.event === 'mute') {
+        audioState.microphoneMuted = msg.muted;
+        log(`${msg.source} ${msg.muted ? 'muted' : 'unmuted'}`);
+      } else if (msg.event === 'app-exited') {
+        audioState.appExited = true;
+        log(`warning: ${appExitedWarning(msg.exe)}`);
+      } else if (msg.event === 'silent') {
+        audioState.microphoneSilent = msg.silent;
+        log(msg.silent ? `warning: ${SILENT_WARNING}` : 'microphone signal is back');
+      }
+      writeState();
+    });
+    capture.on('error', e => {
+      log(`capture error: ${e.message}`);
+      stop('error');
+    });
+
+    const signals = ['SIGINT', 'SIGTERM', 'SIGBREAK'];
+    const onSignal = () => stop('signal');
+    signals.forEach(s => process.on(s, onSignal));
+    const timers = [];
+    timers.push(
+      setInterval(() => {
+        if (fs.existsSync(stopFile)) stop('stop');
+        followPause(fs.existsSync(pauseFile));
+        // --duration counts recorded time, so a pause does not eat into it
+        if (duration && run.fedSeconds >= duration) stop('duration');
+      }, 250),
+    );
+    timers.push(
+      setInterval(() => {
+        const last = run.segments[run.segments.length - 1];
+        const text = last ? last.text.trim().slice(0, 300) : '';
+        if (text !== lastText) {
+          lastText = text;
+          writeState();
+        }
+      }, 1000),
+    );
+    timers.push(
+      setInterval(() => {
+        const avg = level.n ? level.sum / level.n : 0;
+        level = { sum: 0, n: 0 };
+        log(`recording ${Math.round(run.fedSeconds)} s${paused ? ' (paused)' : ''}, ${run.segments.length} segments, level ${avg.toFixed(3)}`);
+      }, 10_000),
+    );
+
+    try {
+      try {
+        await capture.start();
+      } catch (err) {
+        timers.forEach(t => clearInterval(t));
+        try {
+          wav?.close();
+        } catch {
+          // best effort
+        }
+        if (wav) fs.rmSync(wav.file, { force: true });  // nothing was recorded
+        finished(false, { error: err.message });
+        throw await run.fail(err);
+      }
+      stateReady = true;
+      writeState();
+      log(`recording "${title}" (${options.threads ?? 'default'} threads)${duration ? ` for ${duration} s` : ''}; stop with "scriptorium stop" or Ctrl+C`);
+      await stopped;
+      log(`stopping (${stopReason})`);
+      phase = 'finishing';
+      writeState();
+    } finally {
+      timers.forEach(t => clearInterval(t));
+      signals.forEach(s => process.off(s, onSignal));
+      await capture.stop();
+      stateReady = false;
+    }
+
+    try {
+      let audio = null;
+      try {
+        audio = wav?.close() ?? null;
+      } catch (err) {
+        if (!dataError) dataError = err;
+      }
+      if (dataError) throw dataError;
+      if (audio)
+        run.attachFile('recording', audio.path, {
+          seconds: audio.seconds,
+          sampleRate: 16000,
+          format: 'wav',
+          ...(audioState.app ? { app: { exe: audioState.app.exe, name: audioState.app.name } } : {}),
+        });
+      log('finishing the transcript');
+      const result = await run.finish();
+      result.audioPath = audio?.path ?? null;
+      result.textPath = paths.txt;
+      result.startedAt = startedAt.toISOString();
+      result.pausedSeconds = Math.round((pausedMs + (pausedAt ? Date.now() - pausedAt : 0)) / 1000);
+      result.stopReason = stopReason;
+      if (audioState.app) result.app = { exe: audioState.app.exe, name: audioState.app.name, exited: audioState.appExited };
+      deliver(result, opts, { stream, title });
+      // A capture error still saves what was recorded, but the notice should say it went wrong.
+      finished(stopReason !== 'error', {
+        audioPath: result.audioPath,
+        textPath: result.textPath,
+        ...(stopReason === 'error' ? { error: 'audio capture failed; what was recorded until then is saved' } : {}),
+      });
+      if (stopReason === 'error') process.exitCode = 1;
+    } catch (err) {
+      finished(false, { error: err.message });
+      throw await run.fail(err);
+    } finally {
+      fs.rmSync(statePath, { force: true });
+      fs.rmSync(stopFile, { force: true });
+      fs.rmSync(pauseFile, { force: true });
+    }
   } finally {
-    fs.rmSync(statePath, { force: true });
-    fs.rmSync(stopFile, { force: true });
-    fs.rmSync(pauseFile, { force: true });
     store?.close();
   }
 }
 
 module.exports = {
   checkSources,
+  detachArgs,
   cmdRecord,
   cmdStop,
   recordingStatus,

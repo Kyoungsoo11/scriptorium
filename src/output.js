@@ -7,8 +7,9 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const childProcess = require('node:child_process');
 
+const { resolveEnv } = require('./env');
 const { UsageError } = require('./store');
 
 /** Exit code of `record` when the name is taken, so the tray app can offer to overwrite. */
@@ -26,23 +27,50 @@ class NameTakenError extends UsageError {
 }
 
 /**
- * The user's Documents folder, following a move (e.g. to OneDrive) made in Explorer. The registry
- * holds it as "%USERPROFILE%\OneDrive\문서" style text, expanded here.
+ * The user's Documents folder, following a move (e.g. to OneDrive) made in Explorer.
+ * Uses scriptorium-core.exe (Win32 RegGetValueW / SHGetKnownFolderPath) or a UTF-8 PowerShell
+ * query so non-ASCII paths such as "%USERPROFILE%\OneDrive\문서" stay intact on Korean Windows.
  */
-function documentsDir() {
-  try {
-    const out = execFileSync(
-      'reg',
-      ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders', '/v', 'Personal'],
-      { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] },
-    );
-    const m = /Personal\s+REG_(?:EXPAND_)?SZ\s+(.+)/.exec(out);
-    if (m) {
-      const dir = m[1].trim().replace(/%([^%]+)%/g, (all, name) => process.env[name] ?? all);
-      if (path.isAbsolute(dir)) return dir;
+function documentsDir(opts = {}) {
+  const accept = raw => {
+    const out = String(raw || '').trim();
+    if (!out) return null;
+    const dir = out.replace(/%([^%]+)%/g, (all, name) => process.env[name] ?? all);
+    return path.isAbsolute(dir) ? dir : null;
+  };
+  if (process.platform === 'win32') {
+    const coreExe = opts.coreExe !== undefined ? opts.coreExe : resolveEnv(opts).coreExe;
+    if (coreExe && fs.existsSync(coreExe)) {
+      try {
+        const dir = accept(
+          childProcess.execFileSync(coreExe, ['documents-dir'], {
+            encoding: 'utf8',
+            windowsHide: true,
+            stdio: ['ignore', 'pipe', 'ignore'],
+          }),
+        );
+        if (dir) return dir;
+      } catch {
+        // fall through to PowerShell UTF-8 query
+      }
     }
-  } catch {
-    // not Windows, or no such value
+    try {
+      const cmd =
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " +
+        "$v = [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders', 'Personal', ''); " +
+        "if (-not $v) { $v = [Environment]::GetFolderPath('MyDocuments') }; " +
+        "if ($v) { [Console]::Out.Write([Environment]::ExpandEnvironmentVariables([string]$v)) }";
+      const dir = accept(
+        childProcess.execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], {
+          encoding: 'utf8',
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }),
+      );
+      if (dir) return dir;
+    } catch {
+      // no PowerShell, or no such value
+    }
   }
   return path.join(os.homedir(), 'Documents');
 }
@@ -50,7 +78,7 @@ function documentsDir() {
 /** Folder for recordings and their transcripts: --output-dir, SCRIPTORIUM_OUTPUT, or Documents\Scriptorium. */
 function outputDir(opts = {}) {
   const given = opts['output-dir'] || process.env.SCRIPTORIUM_OUTPUT;
-  return path.resolve(given || path.join(documentsDir(), 'Scriptorium'));
+  return path.resolve(given || path.join(documentsDir(opts), 'Scriptorium'));
 }
 
 const RESERVED = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])$/i;

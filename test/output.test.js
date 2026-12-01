@@ -8,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 
-const { safeFileName, defaultTitle, recordingPaths, checkNames, takenNames, isOwnFile, NAME_TAKEN_EXIT } = require('../src/output');
+const { safeFileName, defaultTitle, recordingPaths, checkNames, takenNames, isOwnFile, documentsDir, outputDir, NAME_TAKEN_EXIT } = require('../src/output');
 const { render, toAltEntries } = require('../src/format');
 const { Store } = require('../src/store');
 
@@ -245,5 +245,65 @@ test('pause and resume go through recording-<id>.pause and wait for the recorder
   } finally {
     fake.kill();
     fs.rmSync(data, { recursive: true, force: true });
+  }
+});
+
+test('documentsDir preserves Korean/non-ASCII UTF-8 paths and falls back cleanly', () => {
+  const childProcess = require('node:child_process');
+  const { resolveEnv } = require('../src/env');
+
+  // 1. Live Windows integration: coreExe and PowerShell UTF-8 fallback agree and produce no U+FFFD
+  if (process.platform === 'win32') {
+    const core = resolveEnv().coreExe;
+    const viaCore = documentsDir();
+    const viaPs = documentsDir({ coreExe: '' });
+    assert.ok(path.isAbsolute(viaCore), viaCore);
+    assert.ok(path.isAbsolute(viaPs), viaPs);
+    assert.equal(viaCore.includes('\ufffd'), false, `mojibake in ${viaCore}`);
+    assert.equal(viaPs.includes('\ufffd'), false, `mojibake in ${viaPs}`);
+    assert.equal(viaCore.toLowerCase(), viaPs.toLowerCase());
+    if (fs.existsSync(core)) {
+      const r = spawnSync(core, ['documents-dir'], { encoding: 'utf8', windowsHide: true });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout.trim().toLowerCase(), viaCore.toLowerCase());
+    }
+  }
+
+  // 2. Stubbed UTF-8 outputs with Korean characters and %USERPROFILE% expansion
+  const origExec = childProcess.execFileSync;
+  const origExists = fs.existsSync;
+  const origPlatform = process.platform;
+  const origUserProfile = process.env.USERPROFILE;
+  try {
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    process.env.USERPROFILE = 'C:\\Users\\김경수';
+    fs.existsSync = () => true;
+    childProcess.execFileSync = (cmd, args) => {
+      assert.ok(args.includes('documents-dir'));
+      return 'C:\\Users\\김경수\\OneDrive\\문서\r\n';
+    };
+    assert.equal(documentsDir({ coreExe: 'C:\\fake\\scriptorium-core.exe' }), 'C:\\Users\\김경수\\OneDrive\\문서');
+    assert.equal(outputDir({ coreExe: 'C:\\fake\\scriptorium-core.exe' }), path.resolve('C:\\Users\\김경수\\OneDrive\\문서\\Scriptorium'));
+
+    // When coreExe is missing/fails, PowerShell UTF-8 fallback expands %USERPROFILE% and keeps Korean text
+    fs.existsSync = () => false;
+    childProcess.execFileSync = cmd => {
+      assert.equal(cmd, 'powershell.exe');
+      return '%USERPROFILE%\\OneDrive\\문서\r\n';
+    };
+    assert.equal(documentsDir({ coreExe: '' }), 'C:\\Users\\김경수\\OneDrive\\문서');
+
+    // 3. Non-Windows fallback skips Windows commands and returns ~/Documents
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    childProcess.execFileSync = () => {
+      throw new Error('must not run Windows tools on non-Windows');
+    };
+    assert.equal(documentsDir(), path.join(os.homedir(), 'Documents'));
+  } finally {
+    childProcess.execFileSync = origExec;
+    fs.existsSync = origExists;
+    Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
+    if (origUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = origUserProfile;
   }
 });

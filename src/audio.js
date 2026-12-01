@@ -27,9 +27,14 @@ class WavWriter {
   }
 
   close() {
-    fs.writeSync(this.fd, header(this.bytes), 0, 44, 0);
-    fs.closeSync(this.fd);
-    return { path: this.file, seconds: this.bytes / 2 / SAMPLE_RATE };
+    if (this.fd === null) return { path: this.file, seconds: this.bytes / 2 / SAMPLE_RATE };
+    try {
+      fs.writeSync(this.fd, header(this.bytes), 0, 44, 0);
+      return { path: this.file, seconds: this.bytes / 2 / SAMPLE_RATE };
+    } finally {
+      fs.closeSync(this.fd);
+      this.fd = null;
+    }
   }
 }
 
