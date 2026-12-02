@@ -20,6 +20,7 @@
 #include <shellapi.h>
 #include <windowsx.h>
 #include <commctrl.h>
+#include <commdlg.h>
 #include <shobjidl.h>
 
 #include <algorithm>
@@ -79,14 +80,16 @@ enum FormId : UINT {
     ID_DURATION,
     ID_PROMPT,
     ID_START,
+    ID_TRANSCRIBE,  // opens file picker to transcribe audio/video files
     ID_CLEAN,  // the 정리 button: opens the same choices as the tray menu's 정리
     ID_FORM_STATUS,
 };
 constexpr int kClientWidth = 360;  // at 96 DPI
 
-constexpr UINT WM_LISTS_LOADED = WM_APP + 2;  // lParam: Lists* from a worker thread
-constexpr UINT WM_START_DONE = WM_APP + 3;    // lParam: StartResult* from a worker thread
-constexpr UINT WM_CLEAN_DONE = WM_APP + 4;    // lParam: CleanResult* from a worker thread
+constexpr UINT WM_LISTS_LOADED = WM_APP + 2;     // lParam: Lists* from a worker thread
+constexpr UINT WM_START_DONE = WM_APP + 3;       // lParam: StartResult* from a worker thread
+constexpr UINT WM_CLEAN_DONE = WM_APP + 4;       // lParam: CleanResult* from a worker thread
+constexpr UINT WM_TRANSCRIBE_DONE = WM_APP + 5;  // lParam: TranscribeResult* from a worker thread
 
 enum TimerId : UINT_PTR { TIMER_PROBE = 1, TIMER_POLL, TIMER_CLEAR_STATUS };
 constexpr ULONGLONG kIdleExitMs = 15000;           // background mode: linger so the last notice can be read
@@ -285,7 +288,11 @@ struct App {
     HWND runningHeader = nullptr, emptyLabel = nullptr;
     HWND lastFocus = nullptr;  // focused control when the window was last deactivated
     std::wstring dataDirArg;   // --data-dir as given (empty: the default folder)
-    bool modal = false;        // a message box is open
+    bool modal = false;        // a message box or file dialog is open
+    std::wstring lastNoticePath;  // .txt file or folder opened when clicking the latest completion toast
+    bool darkMode = false;
+    HBRUSH darkBgBrush = nullptr, darkEditBrush = nullptr;
+    int scrollY = 0, contentH = 0, viewH = 0;
 } g;
 
 UINT windowDpi() { return g.wnd ? GetDpiForWindow(g.wnd) : 96; }
@@ -446,6 +453,84 @@ void notify(const std::wstring &title, const std::wstring &text, bool warning = 
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
+// ---- theme (Windows 10/11 dark mode) ------------------------------------------------------
+
+constexpr COLORREF kDarkBg = RGB(32, 32, 32);
+constexpr COLORREF kDarkEditBg = RGB(45, 45, 45);
+constexpr COLORREF kDarkText = RGB(240, 240, 240);
+constexpr COLORREF kDarkMuted = RGB(170, 170, 170);
+constexpr COLORREF kDarkWarn = RGB(255, 118, 108);
+constexpr COLORREF kLightWarn = RGB(196, 43, 28);
+
+bool isSystemDarkMode() {
+    DWORD light = 1, size = sizeof light;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &size) == ERROR_SUCCESS)
+        return light == 0;
+    return false;
+}
+
+void setWindowThemeDyn(HWND hwnd, const wchar_t *subApp, const wchar_t *subId) {
+    using Fn = HRESULT(WINAPI *)(HWND, LPCWSTR, LPCWSTR);
+    static Fn fn = []() -> Fn {
+        HMODULE m = LoadLibraryW(L"uxtheme.dll");
+        return m ? reinterpret_cast<Fn>(GetProcAddress(m, "SetWindowTheme")) : nullptr;
+    }();
+    if (fn && hwnd) fn(hwnd, subApp, subId);
+}
+
+/** Lets Win32 popup menus and scrollbars follow the system dark mode on Windows 10 1903+ / 11. */
+void enableDarkMenus() {
+    HMODULE m = LoadLibraryW(L"uxtheme.dll");
+    if (!m) return;
+    using SetPreferredAppModeFn = int(WINAPI *)(int);
+    using FlushMenuThemesFn = void(WINAPI *)();
+    if (auto setMode = reinterpret_cast<SetPreferredAppModeFn>(GetProcAddress(m, MAKEINTRESOURCEA(135))))
+        setMode(1);  // AllowDark
+    if (auto flush = reinterpret_cast<FlushMenuThemesFn>(GetProcAddress(m, MAKEINTRESOURCEA(136)))) flush();
+}
+
+void applyControlTheme(HWND h) {
+    if (!h) return;
+    wchar_t cls[32]{};
+    GetClassNameW(h, cls, (int)std::size(cls));
+    if (_wcsicmp(cls, L"BUTTON") == 0) {
+        DWORD type = (DWORD)GetWindowLongPtrW(h, GWL_STYLE) & BS_TYPEMASK;
+        if (type == BS_AUTOCHECKBOX || type == BS_CHECKBOX) {
+            // Classic rendering lets WM_CTLCOLORSTATIC paint light text on dark background.
+            setWindowThemeDyn(h, g.darkMode ? L"" : nullptr, g.darkMode ? L"" : nullptr);
+        } else {
+            setWindowThemeDyn(h, g.darkMode ? L"DarkMode_Explorer" : nullptr, nullptr);
+        }
+    } else if (_wcsicmp(cls, L"COMBOBOX") == 0) {
+        setWindowThemeDyn(h, g.darkMode ? L"DarkMode_CFD" : nullptr, nullptr);
+    } else if (_wcsicmp(cls, L"EDIT") == 0) {
+        setWindowThemeDyn(h, g.darkMode ? L"DarkMode_Explorer" : nullptr, nullptr);
+    }
+}
+
+void applyTheme() {
+    g.darkMode = isSystemDarkMode();
+    if (g.darkMode) {
+        if (!g.darkBgBrush) g.darkBgBrush = CreateSolidBrush(kDarkBg);
+        if (!g.darkEditBrush) g.darkEditBrush = CreateSolidBrush(kDarkEditBg);
+    }
+    if (!g.wnd) return;
+    using DwmSetAttrFn = HRESULT(WINAPI *)(HWND, DWORD, LPCVOID, DWORD);
+    static DwmSetAttrFn dwmSetAttr = []() -> DwmSetAttrFn {
+        HMODULE m = LoadLibraryW(L"dwmapi.dll");
+        return m ? reinterpret_cast<DwmSetAttrFn>(GetProcAddress(m, "DwmSetWindowAttribute")) : nullptr;
+    }();
+    if (dwmSetAttr) {
+        BOOL dark = g.darkMode ? TRUE : FALSE;
+        // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win 10 20H1+ / Win 11); 19 = older Win 10 fallback
+        if (FAILED(dwmSetAttr(g.wnd, 20, &dark, sizeof dark))) dwmSetAttr(g.wnd, 19, &dark, sizeof dark);
+    }
+    setWindowThemeDyn(g.wnd, g.darkMode ? L"DarkMode_Explorer" : nullptr, nullptr);
+    for (HWND c = GetWindow(g.wnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) applyControlTheme(c);
+    RedrawWindow(g.wnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+}
+
 // ---- window -------------------------------------------------------------------------------
 
 void ensureFonts() {
@@ -466,6 +551,7 @@ HWND makeChild(const wchar_t *cls, const wchar_t *text, DWORD style, UINT id, HF
     HWND h = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, g.wnd,
                              reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)), g.inst, nullptr);
     SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+    applyControlTheme(h);
     return h;
 }
 
@@ -517,13 +603,13 @@ void requestLists();
 void poll();
 void restoreFocus();
 
-/** Height of the client area; positions every control: running work on top, the new-recording form below. */
+/** Total content height; positions every control shifted by -g.scrollY. */
 int layout() {
     ensureFonts();
     RECT rc;
     GetClientRect(g.wnd, &rc);
     const int m = S(14), w = rc.right - rc.left - 2 * m;
-    int y = m;
+    int y = m - g.scrollY;
     if (g.runningHeader) SetWindowPos(g.runningHeader, nullptr, m, y, w, S(20), SWP_NOZORDER), y += S(24);
     if (g.rows.empty()) {
         if (g.emptyLabel) SetWindowPos(g.emptyLabel, nullptr, m, y, w, S(20), SWP_NOZORDER);
@@ -547,29 +633,68 @@ int layout() {
         y += S(10);
     }
     if (!g.rows.empty()) y -= S(4);
-    return layoutForm(m, y + S(6), w) + m;
+    return layoutForm(m, y + S(6), w) + g.scrollY + m;
 }
 
-/** Sizes the window to its content (fixed width), keeping its bottom edge where it was. */
+void updateScrollBar() {
+    bool need = g.contentH > g.viewH && g.viewH > 0;
+    DWORD style = (DWORD)GetWindowLongPtrW(g.wnd, GWL_STYLE);
+    bool has = (style & WS_VSCROLL) != 0;
+    if (need != has) {
+        SetWindowLongPtrW(g.wnd, GWL_STYLE, need ? (style | WS_VSCROLL) : (style & ~WS_VSCROLL));
+        SetWindowPos(g.wnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+    if (need) {
+        SCROLLINFO si{sizeof si, SIF_RANGE | SIF_PAGE | SIF_POS};
+        si.nMin = 0;
+        si.nMax = std::max(0, g.contentH - 1);
+        si.nPage = (UINT)std::max(1, g.viewH);
+        si.nPos = g.scrollY;
+        SetScrollInfo(g.wnd, SB_VERT, &si, TRUE);
+    }
+}
+
+void scrollTo(int y) {
+    int maxY = std::max(0, g.contentH - g.viewH);
+    int next = std::clamp(y, 0, maxY);
+    if (next == g.scrollY) return;
+    g.scrollY = next;
+    layout();
+    updateScrollBar();
+    RedrawWindow(g.wnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+}
+
+/** Sizes the window to its content (fixed width), clamping to the monitor work area with scroll when tall. */
 void fitWindow() {
     UINT dpi = windowDpi();
     int clientW = scaled(kClientWidth, dpi);
-    // lay out once at the right width so the height is right
     RECT wr;
-    GetWindowRect(g.wnd, &wr);
-    RECT want{0, 0, clientW, 100};
-    DWORD style = (DWORD)GetWindowLongPtrW(g.wnd, GWL_STYLE), ex = (DWORD)GetWindowLongPtrW(g.wnd, GWL_EXSTYLE);
-    AdjustWindowRectExForDpi(&want, style, FALSE, ex, dpi);
-    int frameW = want.right - want.left, frameExtraH = (want.bottom - want.top) - 100;
-    if (wr.right - wr.left != frameW) SetWindowPos(g.wnd, nullptr, 0, 0, frameW, wr.bottom - wr.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-    int h = layout() + frameExtraH;
     GetWindowRect(g.wnd, &wr);
     MONITORINFO mi{sizeof mi};
     GetMonitorInfoW(MonitorFromWindow(g.wnd, MONITOR_DEFAULTTONEAREST), &mi);
-    int top = std::max<int>(wr.bottom - h, mi.rcWork.top);  // keep the title bar on screen
-    if (wr.bottom - wr.top != h || wr.top != top)
+    DWORD style = (DWORD)GetWindowLongPtrW(g.wnd, GWL_STYLE), ex = (DWORD)GetWindowLongPtrW(g.wnd, GWL_EXSTYLE);
+    RECT want{0, 0, clientW, 100};
+    AdjustWindowRectExForDpi(&want, style & ~WS_VSCROLL, FALSE, ex, dpi);
+    int baseFrameW = want.right - want.left, frameExtraH = (want.bottom - want.top) - 100;
+    if (wr.right - wr.left != baseFrameW)
+        SetWindowPos(g.wnd, nullptr, 0, 0, baseFrameW, wr.bottom - wr.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    int contentH = layout();
+    int maxFrameH = std::max(S(300), (int)(mi.rcWork.bottom - mi.rcWork.top) - S(24));
+    int maxClientH = std::max(S(240), maxFrameH - frameExtraH);
+    bool needScroll = contentH > maxClientH;
+    int viewH = needScroll ? maxClientH : contentH;
+    int frameW = baseFrameW + (needScroll ? GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) : 0);
+    int h = viewH + frameExtraH;
+    g.contentH = contentH;
+    g.viewH = viewH;
+    g.scrollY = needScroll ? std::clamp(g.scrollY, 0, std::max(0, contentH - viewH)) : 0;
+    updateScrollBar();
+    GetWindowRect(g.wnd, &wr);
+    int top = std::clamp<int>(wr.bottom - h, mi.rcWork.top, std::max<int>(mi.rcWork.top, mi.rcWork.bottom - h));
+    if (wr.bottom - wr.top != h || wr.right - wr.left != frameW || wr.top != top)
         SetWindowPos(g.wnd, nullptr, wr.left, top, frameW, h, SWP_NOZORDER | SWP_NOACTIVATE);
-    layout();
+    g.contentH = layout();
+    updateScrollBar();
     // Moved controls leave their old pixels behind otherwise (WS_CLIPCHILDREN keeps the parent
     // from painting under them while they move).
     RedrawWindow(g.wnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
@@ -686,11 +811,12 @@ struct Form {
     std::vector<HWND> labels;  // 제목, 소리, 프로그램, 마이크, 언어, 화자 수, 시간 제한, 단어 힌트
     HWND title = nullptr, source = nullptr, app = nullptr, appRefresh = nullptr, mic = nullptr, lang = nullptr;
     HWND advanced = nullptr, diarize = nullptr, speakers = nullptr, duration = nullptr, prompt = nullptr;
-    HWND start = nullptr, clean = nullptr, status = nullptr;
+    HWND start = nullptr, transcribe = nullptr, clean = nullptr, status = nullptr;
     bool statusError = false;
     std::vector<std::wstring> micIds;  // parallel to the mic combo's items
     std::vector<std::wstring> appExes;  // parallel to the program combo's items; "" = all programs
     bool starting = false;
+    bool transcribing = false;
     bool cleaning = false;  // from choosing what to delete until it is done
     bool listsLoading = false;
     Settings settings;
@@ -705,7 +831,13 @@ void restoreFocus() {
     if (h) SetFocus(h);
 }
 
-const wchar_t *kLanguages[][2] = {{L"ko", L"한국어"}, {L"en", L"영어"}, {L"auto", L"자동 감지"}};
+const wchar_t *kLanguages[][2] = {
+    {L"ko", L"한국어"},
+    {L"en", L"영어"},
+    {L"ja", L"일본어"},
+    {L"zh", L"중국어"},
+    {L"auto", L"자동 감지"},
+};
 const wchar_t *kSources[] = {L"마이크 + 컴퓨터 소리", L"컴퓨터 소리만", L"마이크만"};
 
 std::wstring windowText(HWND h) {
@@ -755,6 +887,7 @@ void updateFormEnabled() {
     EnableWindow(form.app, source != 2);  // microphone only: no program sound
     EnableWindow(form.appRefresh, source != 2 && !form.listsLoading);
     EnableWindow(form.start, !form.starting);
+    if (form.transcribe) EnableWindow(form.transcribe, !form.transcribing);
     EnableWindow(form.clean, !form.cleaning);
 }
 
@@ -768,13 +901,14 @@ void createForm() {
                                  0, 0, 0, 0, g.wnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)), g.inst, nullptr);
         SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g.font), FALSE);
         SendMessageW(h, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue));
+        applyControlTheme(h);
         return h;
     };
     auto combo = [](UINT id, DWORD style) {
         return makeChild(L"COMBOBOX", L"", style | WS_TABSTOP | WS_VSCROLL, id, g.font);
     };
 
-    form.header = makeChild(L"STATIC", L"새 녹음", SS_LEFT | SS_NOPREFIX, ID_NEW_HEADER, g.boldFont);
+    form.header = makeChild(L"STATIC", L"새 녹음 (또는 파일 끌어다 놓기)", SS_LEFT | SS_NOPREFIX, ID_NEW_HEADER, g.boldFont);
     label(L"제목");
     form.title = edit(ID_TITLE, L"비워두면 날짜와 시간");
     label(L"소리");
@@ -801,6 +935,7 @@ void createForm() {
     label(L"단어 힌트");
     form.prompt = edit(ID_PROMPT, L"전문 용어를 쉼표로 (예: 세마포어, LRU)");
     form.start = makeChild(L"BUTTON", L"녹음 시작", BS_DEFPUSHBUTTON | WS_TABSTOP, ID_START, g.font);
+    form.transcribe = makeChild(L"BUTTON", L"파일 전사…", BS_PUSHBUTTON | WS_TABSTOP, ID_TRANSCRIBE, g.font);
     form.clean = makeChild(L"BUTTON", L"정리…", BS_PUSHBUTTON | WS_TABSTOP, ID_CLEAN, g.font);
     form.status = makeChild(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, ID_FORM_STATUS, g.font);
 
@@ -854,9 +989,10 @@ int layoutForm(int m, int y, int w) {
         y += rowH + gap;
     }
     y += S(4);
-    const int startW = S(116), startH = S(30);
+    const int startW = S(104), transW = S(96), cleanW = S(64), startH = S(30);
+    SetWindowPos(form.clean, nullptr, m, y, cleanW, startH, SWP_NOZORDER);
+    SetWindowPos(form.transcribe, nullptr, m + cleanW + gap, y, transW, startH, SWP_NOZORDER);
     SetWindowPos(form.start, nullptr, m + w - startW, y, startW, startH, SWP_NOZORDER);
-    SetWindowPos(form.clean, nullptr, m, y, S(72), startH, SWP_NOZORDER);
     y += startH;
     if (GetWindowTextLengthW(form.status)) {
         // measure the status text so long errors wrap instead of being cut off
@@ -1116,6 +1252,184 @@ void onStartDone(std::unique_ptr<StartResult> res) {
     poll();
 }
 
+// -- starting a file transcription (button or drag-and-drop) --
+
+struct TranscribeResult {
+    bool ok = false;
+    bool overwrite = false;
+    bool nameTaken = false;
+    bool nameRecording = false;
+    std::vector<std::wstring> files;
+    std::wstring message;
+};
+
+/**
+ * Starts `scriptorium transcribe <files...>` using the form's language/diarize/prompt options.
+ * Waits briefly (1.5 s) so immediate errors such as a taken transcript name (exit 3) can be
+ * handled interactively with an overwrite prompt while valid runs keep going in the background.
+ */
+void startTranscribeFiles(const std::vector<std::wstring> &files, bool overwrite = false) {
+    if (files.empty() || form.transcribing) return;
+    if (!cliReady()) {
+        std::wstring what = !fileExists(g.paths.node) ? (g.paths.node.empty() ? L"node.exe (PATH에 없음)" : g.paths.node)
+                                                      : g.paths.cli;
+        setFormStatus(L"Scriptorium 명령줄 도구를 찾지 못했어요: " + what, true);
+        return;
+    }
+    int langSel = std::clamp((int)SendMessageW(form.lang, CB_GETCURSEL, 0, 0), 0, (int)std::size(kLanguages) - 1);
+    bool advanced = Button_GetCheck(form.advanced) == BST_CHECKED;
+    bool diarize = advanced && Button_GetCheck(form.diarize) == BST_CHECKED;
+    std::wstring speakers = diarize ? windowText(form.speakers) : L"";
+    std::wstring prompt = advanced ? windowText(form.prompt) : L"";
+    if (!speakers.empty() && _wtoi(speakers.c_str()) < 2) {
+        setFormStatus(L"화자 수는 2 이상의 숫자로 적거나 비워 주세요.", true);
+        return;
+    }
+
+    std::vector<std::wstring> args = {g.paths.node, g.paths.cli, L"transcribe"};
+    for (const std::wstring &f : files) args.push_back(f);
+    args.insert(args.end(), {L"--data-dir", g.paths.dataDir, L"--lang", kLanguages[langSel][0]});
+    if (overwrite) args.push_back(L"--overwrite");
+    if (diarize) args.push_back(L"--diarize");
+    if (!speakers.empty()) args.insert(args.end(), {L"--speakers", speakers});
+    if (!prompt.empty()) args.insert(args.end(), {L"--prompt", prompt});
+
+    form.transcribing = true;
+    updateFormEnabled();
+    setFormStatus(files.size() == 1 ? L"'" + fileName(files[0]) + L"' 파일 전사를 시작하는 중…"
+                                    : L"파일 " + std::to_wstring(files.size()) + L"개 전사를 시작하는 중…",
+                  false);
+
+    HWND wnd = g.wnd;
+    std::thread([wnd, args, files, overwrite] {
+        auto *res = new TranscribeResult();
+        res->files = files;
+        res->overwrite = overwrite;
+        SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+        HANDLE err = tempCaptureFile(&sa);
+        HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                                 OPEN_EXISTING, 0, nullptr);
+        std::wstring cmd = commandLine(args);
+        STARTUPINFOW si{sizeof si};
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = nul;
+        si.hStdOutput = nul;
+        si.hStdError = err;
+        PROCESS_INFORMATION pi{};
+        if (err != INVALID_HANDLE_VALUE &&
+            CreateProcessW(args[0].c_str(), cmd.data(), nullptr, nullptr, TRUE,
+                           CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP, nullptr, nullptr, &si, &pi)) {
+            DWORD wait = WaitForSingleObject(pi.hProcess, 1500);
+            if (wait == WAIT_TIMEOUT) {
+                res->ok = true;
+            } else {
+                DWORD code = 1;
+                GetExitCodeProcess(pi.hProcess, &code);
+                if (code == 0) {
+                    res->ok = true;
+                } else {
+                    RunResult r;
+                    r.started = true;
+                    r.exitCode = code;
+                    r.err = readFromStart(err);
+                    res->message = cliError(r, L"파일 전사를 시작하지 못했어요");
+                    res->nameTaken = code == kNameTakenExit;
+                    res->nameRecording = res->message.find(L"being recorded now") != std::wstring::npos;
+                }
+            }
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        } else {
+            res->message = L"node.exe를 실행하지 못했어요";
+        }
+        if (err != INVALID_HANDLE_VALUE) CloseHandle(err);
+        if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+        if (!PostMessageW(wnd, WM_TRANSCRIBE_DONE, 0, reinterpret_cast<LPARAM>(res))) delete res;
+    }).detach();
+}
+
+void onTranscribeDone(std::unique_ptr<TranscribeResult> res) {
+    form.transcribing = false;
+    updateFormEnabled();
+    if (res->ok) {
+        std::wstring msg = res->files.size() == 1 ? L"'" + fileName(res->files[0]) + L"' 전사를 시작했어요"
+                                                  : L"파일 " + std::to_wstring(res->files.size()) + L"개 전사를 시작했어요";
+        setFormStatus(msg, false);
+        SetTimer(g.wnd, TIMER_CLEAR_STATUS, 6000, nullptr);
+    } else if (res->nameTaken && res->nameRecording) {
+        setFormStatus(L"같은 이름으로 진행 중인 작업이 있어 전사를 시작하지 못했어요.", true);
+    } else if (res->nameTaken && !res->overwrite) {
+        setFormStatus(L"", false);
+        std::wstring text = L"같은 이름의 전사본(.txt) 파일이 이미 있어요.\n\n"
+                            L"기존 전사본을 덮어쓰고 파일 전사를 시작할까요?";
+        if (modalBox(text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2, L"Scriptorium 파일 전사") == IDYES) {
+            startTranscribeFiles(res->files, true);
+            return;
+        }
+        setFormStatus(L"전사를 취소했어요.", false);
+        SetTimer(g.wnd, TIMER_CLEAR_STATUS, 4000, nullptr);
+    } else {
+        setFormStatus(res->message, true);
+    }
+    poll();
+}
+
+void pickTranscribeFiles() {
+    if (form.transcribing) return;
+    std::vector<wchar_t> buf(32768, L'\0');
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof ofn;
+    ofn.hwndOwner = g.wnd;
+    ofn.lpstrFilter =
+        L"오디오·비디오 파일\0*.m4a;*.mp3;*.wav;*.mp4;*.mkv;*.mov;*.flac;*.aac;*.ogg;*.wma;*.webm;*.avi;*.wmv;*.opus\0"
+        L"모든 파일 (*.*)\0*.*\0";
+    ofn.lpstrFile = buf.data();
+    ofn.nMaxFile = (DWORD)buf.size();
+    ofn.lpstrTitle = L"전사할 오디오·비디오 파일 선택";
+    ofn.Flags = OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    g.modal = true;
+    BOOL ok = GetOpenFileNameW(&ofn);
+    g.modal = false;
+    if (!ok || !IsWindow(g.wnd)) return;
+    std::vector<std::wstring> files;
+    const wchar_t *p = buf.data();
+    std::wstring first = p;
+    p += first.size() + 1;
+    if (*p == L'\0') {
+        if (fileExists(first)) files.push_back(first);
+    } else {
+        while (*p) {
+            std::wstring name = p;
+            std::wstring full = joinPath(first, name);
+            if (fileExists(full)) files.push_back(full);
+            p += name.size() + 1;
+        }
+    }
+    if (!files.empty()) {
+        showWindow();
+        startTranscribeFiles(files);
+    }
+}
+
+void onDropFiles(HDROP drop) {
+    UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+    std::vector<std::wstring> files;
+    for (UINT i = 0; i < count; i++) {
+        UINT len = DragQueryFileW(drop, i, nullptr, 0);
+        if (!len) continue;
+        std::wstring path(len, L'\0');
+        DragQueryFileW(drop, i, path.data(), len + 1);
+        if (fileExists(path)) files.push_back(std::move(path));
+    }
+    DragFinish(drop);
+    if (!files.empty()) {
+        showWindow();
+        startTranscribeFiles(files);
+    } else {
+        setFormStatus(L"폴더가 아니라 오디오·비디오 파일을 끌어다 놓아 주세요.", true);
+    }
+}
+
 // ---- reading the run folder ------------------------------------------------------------
 
 /**
@@ -1233,16 +1547,21 @@ void announce(const std::vector<Finished> &finished) {
         std::wstring what = fin.recording ? L"녹음" : L"파일 전사";
         if (fin.ok && !fin.textPath.empty()) {
             // "알고리즘 1주차.txt" — the file is what the user goes looking for
+            g.lastNoticePath = fin.textPath;
             size_t slash = fin.textPath.find_last_of(L"\\/");
             std::wstring name = slash == std::wstring::npos ? fin.textPath : fin.textPath.substr(slash + 1);
-            notify(what + L" 완료", fin.title + L" — 전사본을 " + name + L"(으)로 저장했어요");
+            notify(what + L" 완료", fin.title + L" — 전사본을 " + name + L"(으)로 저장했어요 (클릭해 열기)");
         } else if (fin.ok) {
+            g.lastNoticePath = g.paths.outputDir;
             notify(what + L" 완료", fin.title + L" — 노트에 저장했어요");
+        } else {
+            g.lastNoticePath.clear();
+            notify(what + L" 실패", fin.title + (fin.error.empty() ? L"" : L": " + fin.error), true);
         }
-        else notify(what + L" 실패", fin.title + (fin.error.empty() ? L"" : L": " + fin.error), true);
         return;
     }
     int failed = (int)std::count_if(finished.begin(), finished.end(), [](const Finished &x) { return !x.ok; });
+    g.lastNoticePath = failed < (int)finished.size() ? g.paths.outputDir : L"";
     std::wstring text;
     for (const Finished &fin : finished) text += (text.empty() ? L"" : L", ") + fin.title + (fin.ok ? L"" : L" (실패)");
     notify(std::to_wstring(finished.size()) + L"개 작업이 끝났어요" + (failed ? L" · 실패 " + std::to_wstring(failed) + L"개" : L""),
@@ -1256,16 +1575,20 @@ void warnAboutMicrophones() {
         if (!a.live()) continue;
         if (a.micMuted || a.micSilent) {
             stillBad.insert(a.key);
-            if (!g.warned.count(a.key))
+            if (!g.warned.count(a.key)) {
+                g.lastNoticePath.clear();
                 notify(a.micMuted ? L"마이크가 음소거돼 있어요" : L"마이크 신호가 없어요",
                        a.title + L" — 마이크 소리가 녹음되지 않고 있어요. 음소거 키나 Windows 소리 설정을 확인하세요.", true);
+            }
         }
         if (a.appExited) {
             std::wstring key = a.key + L"#app";  // stays set: a program does not come back to this recording
             stillBad.insert(key);
-            if (!g.warned.count(key))
+            if (!g.warned.count(key)) {
+                g.lastNoticePath.clear();
                 notify(a.appName + L"이(가) 종료됐어요",
                        a.title + L" — 이제 그 프로그램 소리는 녹음되지 않아요. 다시 열었다면 새 녹음을 시작하세요.", true);
+            }
         }
     }
     g.warned = std::move(stillBad);
@@ -1285,7 +1608,7 @@ std::wstring tooltipText() {
 /** Background mode (and "종료" while busy) ends by itself a little while after the last piece of work. */
 void checkIdleExit() {
     // a start in flight, an open window or an open prompt keeps the app
-    bool inUse = form.starting || form.cleaning || g.modal || IsWindowVisible(g.wnd);
+    bool inUse = form.starting || form.transcribing || form.cleaning || g.modal || IsWindowVisible(g.wnd);
     if ((g.resident && !g.exitWhenIdle) || g.probe || busy() || inUse) {
         g.idleSince = 0;
         return;
@@ -1540,6 +1863,7 @@ void showCleanMenu() {
 void showMenu(POINT pt) {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, ID_SHOW, L"열기");
+    AppendMenuW(menu, MF_STRING | (form.transcribing ? MF_GRAYED : MF_ENABLED), ID_TRANSCRIBE, L"파일 전사…");
     g.menuStopKeys.clear();
     for (const Activity &a : g.activities) {
         if (!a.live() || a.stopRequested) continue;
@@ -1593,6 +1917,9 @@ void onCommand(UINT id, UINT code) {
     case IDOK:  // Enter
     case ID_START:
         if (code == BN_CLICKED) startRecording();
+        break;
+    case ID_TRANSCRIBE:
+        if (code == BN_CLICKED) pickTranscribeFiles();
         break;
     case ID_SOURCE:
         if (code == CBN_SELCHANGE) updateFormEnabled();
@@ -1658,6 +1985,8 @@ void writeProbe() {
     json += std::string(",\"cliFound\":") + (fileExists(p.cli) ? "true" : "false");
     json += ",\"dataDir\":" + jsonString(p.dataDir);
     json += ",\"outputDir\":" + jsonString(p.outputDir);
+    json += std::string(",\"darkMode\":") + (g.darkMode ? "true" : "false");
+    json += std::string(",\"dropAccept\":") + (((GetWindowLongPtrW(g.wnd, GWL_EXSTYLE) & WS_EX_ACCEPTFILES) != 0) ? "true" : "false");
     json += ",\"activities\":[";
     for (size_t i = 0; i < g.activities.size(); i++) {
         const Activity &a = g.activities[i];
@@ -1695,13 +2024,49 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_LBUTTONUP:
         case NIN_SELECT:
         case NIN_KEYSELECT:
+            showWindow();
+            return 0;
         case NIN_BALLOONUSERCLICK:
+            if (!g.lastNoticePath.empty() && (fileExists(g.lastNoticePath) || dirExists(g.lastNoticePath))) {
+                ShellExecuteW(g.wnd, L"open", g.lastNoticePath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                return 0;
+            }
             showWindow();
             return 0;
         case WM_CONTEXTMENU:
             showMenu({GET_X_LPARAM(wp), GET_Y_LPARAM(wp)});
             return 0;
         }
+        return 0;
+    case WM_DROPFILES:
+        onDropFiles(reinterpret_cast<HDROP>(wp));
+        return 0;
+    case WM_VSCROLL: {
+        SCROLLINFO si{sizeof si, SIF_ALL};
+        GetScrollInfo(hwnd, SB_VERT, &si);
+        int next = g.scrollY;
+        switch (LOWORD(wp)) {
+        case SB_LINEUP: next -= S(24); break;
+        case SB_LINEDOWN: next += S(24); break;
+        case SB_PAGEUP: next -= std::max(S(24), g.viewH - S(24)); break;
+        case SB_PAGEDOWN: next += std::max(S(24), g.viewH - S(24)); break;
+        case SB_THUMBTRACK:
+        case SB_THUMBPOSITION: next = si.nTrackPos; break;
+        case SB_TOP: next = 0; break;
+        case SB_BOTTOM: next = g.contentH; break;
+        }
+        scrollTo(next);
+        return 0;
+    }
+    case WM_MOUSEWHEEL: {
+        if (g.contentH > g.viewH) {
+            int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            scrollTo(g.scrollY - MulDiv(delta, S(48), WHEEL_DELTA));
+        }
+        return 0;
+    }
+    case WM_SETTINGCHANGE:
+        if (lp && _wcsicmp(reinterpret_cast<const wchar_t *>(lp), L"ImmersiveColorSet") == 0) applyTheme();
         return 0;
     case WM_COMMAND:
         onCommand(LOWORD(wp), HIWORD(wp));
@@ -1715,23 +2080,36 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             poll();
         } else if (wp == TIMER_CLEAR_STATUS) {
             KillTimer(hwnd, TIMER_CLEAR_STATUS);
-            if (!form.starting && !form.statusError) setFormStatus(L"", false);
+            if (!form.starting && !form.transcribing && !form.statusError) setFormStatus(L"", false);
         }
         return 0;
-    case WM_CTLCOLORSTATIC: {
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN: {
         HDC dc = reinterpret_cast<HDC>(wp);
         HWND ctl = reinterpret_cast<HWND>(lp);
         UINT id = (UINT)GetDlgCtrlID(ctl);
-        SetBkColor(dc, GetSysColor(COLOR_WINDOW));
-        COLORREF color = GetSysColor(COLOR_WINDOWTEXT);
-        if (id == ID_EMPTY) color = GetSysColor(COLOR_GRAYTEXT);
-        else if (id == ID_FORM_STATUS) color = form.statusError ? RGB(196, 43, 28) : GetSysColor(COLOR_GRAYTEXT);
+        COLORREF bg = g.darkMode ? kDarkBg : GetSysColor(COLOR_WINDOW);
+        COLORREF fg = g.darkMode ? kDarkText : GetSysColor(COLOR_WINDOWTEXT);
+        COLORREF muted = g.darkMode ? kDarkMuted : GetSysColor(COLOR_GRAYTEXT);
+        COLORREF warnColor = g.darkMode ? kDarkWarn : kLightWarn;
+        SetBkColor(dc, bg);
+        COLORREF color = fg;
+        if (id == ID_EMPTY) color = muted;
+        else if (id == ID_FORM_STATUS) color = form.statusError ? warnColor : muted;
         else if (size_t row = 0; rowPart(id, &row) == ROW_STATUS)
-            color = g.rows[row].warn ? RGB(196, 43, 28) : GetSysColor(COLOR_GRAYTEXT);
+            color = g.rows[row].warn ? warnColor : muted;
         else if (rowPart(id, &row) == ROW_TEXT)
-            color = GetSysColor(COLOR_GRAYTEXT);
+            color = muted;
         SetTextColor(dc, color);
-        return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
+        return reinterpret_cast<LRESULT>(g.darkMode && g.darkBgBrush ? g.darkBgBrush : GetSysColorBrush(COLOR_WINDOW));
+    }
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX: {
+        if (!g.darkMode) break;
+        HDC dc = reinterpret_cast<HDC>(wp);
+        SetBkColor(dc, kDarkEditBg);
+        SetTextColor(dc, kDarkText);
+        return reinterpret_cast<LRESULT>(g.darkEditBrush ? g.darkEditBrush : GetSysColorBrush(COLOR_WINDOW));
     }
     case WM_DPICHANGED: {  // moved to a monitor with a different scale
         const RECT *r = reinterpret_cast<const RECT *>(lp);
@@ -1766,17 +2144,23 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CLEAN_DONE:
         onCleanDone(std::unique_ptr<CleanResult>(reinterpret_cast<CleanResult *>(lp)));
         return 0;
+    case WM_TRANSCRIBE_DONE:
+        onTranscribeDone(std::unique_ptr<TranscribeResult>(reinterpret_cast<TranscribeResult *>(lp)));
+        return 0;
     case WM_CLOSE:
         ShowWindow(hwnd, SW_HIDE);  // closing hides; "종료" in the tray menu exits
         return 0;
     case WM_ERASEBKGND: {
         RECT rc;
         GetClientRect(hwnd, &rc);
-        FillRect(reinterpret_cast<HDC>(wp), &rc, GetSysColorBrush(COLOR_WINDOW));
+        FillRect(reinterpret_cast<HDC>(wp), &rc,
+                 g.darkMode && g.darkBgBrush ? g.darkBgBrush : GetSysColorBrush(COLOR_WINDOW));
         return 1;
     }
     case WM_DESTROY:
         removeTrayIcon();
+        if (g.darkBgBrush) DeleteObject(g.darkBgBrush), g.darkBgBrush = nullptr;
+        if (g.darkEditBrush) DeleteObject(g.darkEditBrush), g.darkEditBrush = nullptr;
         PostQuitMessage(0);
         return 0;
     }
@@ -1877,6 +2261,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 
     INITCOMMONCONTROLSEX icc{sizeof icc, ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
+    enableDarkMenus();
 
     WNDCLASSEXW wc{sizeof wc};
     wc.lpfnWndProc = wndProc;
@@ -1896,15 +2281,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, kClientWidth,
                             300, nullptr, nullptr, inst, nullptr);
     if (!g.wnd) return 1;
-    // Lets Explorer's TaskbarCreated broadcast through UIPI if we ever run elevated.
+    DragAcceptFiles(g.wnd, TRUE);
+    // Lets Explorer's TaskbarCreated broadcast and drag-and-drop through UIPI if we ever run elevated.
     ChangeWindowMessageFilterEx(g.wnd, g.taskbarCreated, MSGFLT_ALLOW, nullptr);
     ChangeWindowMessageFilterEx(g.wnd, g.showMessage, MSGFLT_ALLOW, nullptr);
     ChangeWindowMessageFilterEx(g.wnd, g.quitMessage, MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(g.wnd, WM_DROPFILES, MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(g.wnd, 0x0049, MSGFLT_ALLOW, nullptr);  // WM_COPYGLOBALDATA
 
     addTrayIcon();
     if (!g.probe) writeAppFile();
     loadSettings();
+    applyTheme();
     createForm();
+    applyTheme();
     poll();  // builds the window's content and sizes it
     if (!g.probe) requestLists();
     SetTimer(g.wnd, TIMER_POLL, 1000, nullptr);

@@ -1,13 +1,22 @@
 @echo off
-rem Builds whisper.cpp (vendor\whisper.cpp) with MSVC + Ninja from the VS 2022 Build Tools.
+rem Builds whisper.cpp (vendor\whisper.cpp) with MSVC + Ninja from VS 2022.
 rem Usage: scripts\build-whisper.cmd [cpu|vulkan]
 setlocal
 set ROOT=%~dp0..
-set VS=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools
+set "VS="
+set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+if exist "%VSWHERE%" (
+  for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
+)
+if "%VS%"=="" set "VS=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools"
+if not exist "%VS%\VC\Auxiliary\Build\vcvars64.bat" (
+  echo Visual Studio C++ Build Tools not found. >&2
+  exit /b 1
+)
 set MODE=%1
 if "%MODE%"=="" set MODE=cpu
 call "%VS%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
-set PATH=%VS%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin;%VS%\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja;%PATH%
+set "PATH=%VS%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin;%VS%\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja;%PATH%"
 set EXTRA=-DGGML_VULKAN=OFF
 if "%MODE%"=="vulkan" set EXTRA=-DGGML_VULKAN=ON
 rem GGML_NATIVE=OFF + GGML_CPU_ALL_VARIANTS: one build that picks AVX2/AVX-512 at run time,

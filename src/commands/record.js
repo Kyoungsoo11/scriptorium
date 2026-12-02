@@ -230,13 +230,13 @@ async function cmdRecord(env, opts, argv) {
   if (opts.detach) return cmdRecordDetached(env, opts, argv);
   const log = makeLog(opts);
   const options = transcriptionOptions(opts, env);
-  requireModels(env, options);
   const duration = opts.duration ? parseDuration(opts.duration) : null;
   checkSources(opts);
   const startedAt = new Date();
   // Checked before anything starts, so a taken name costs nothing; the empty .txt then holds the
   // name while the recognizer loads (another recording with this title sees it).
   const { title, paths } = recordingTarget(env, opts, startedAt);
+  requireModels(env, options);
   for (const p of [paths.wav, paths.txt].filter(Boolean)) fs.mkdirSync(path.dirname(p), { recursive: true });
   if (paths.txt) fs.writeFileSync(paths.txt, '');
   const store = opts.save === false ? null : openStore(env);

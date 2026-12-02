@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-app:
+    name: Tests & Tray App (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify version metadata sync
+        run: npm run version:check
+
+      - name: Build tray app (Scriptorium.exe)
+        shell: cmd
+        run: scripts\build-app.cmd
+
+      - name: Run test suite
+        run: npm test
+
+  build-core:
+    name: Native Core Engine (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Cache whisper.cpp build
+        uses: actions/cache@v4
+        id: whisper-cache
+        with:
+          path: |
+            vendor/whisper.cpp
+            build/whisper-cpu
+          key: whisper-v1.9.5-cpu-${{ runner.os }}
+
+      - name: Checkout whisper.cpp
+        if: steps.whisper-cache.outputs.cache-hit != 'true'
+        run: git clone --depth 1 --branch v1.9.5 https://github.com/ggml-org/whisper.cpp vendor/whisper.cpp
+
+      - name: Build whisper.cpp
+        if: steps.whisper-cache.outputs.cache-hit != 'true'
+        shell: cmd
+        run: scripts\build-whisper.cmd cpu
+
+      - name: Build scriptorium-core.exe
+        shell: cmd
+        run: scripts\build-core.cmd cpu
+
+      - name: Run native resampler test
+        run: node --test --test-name-pattern="resampler" test/native.test.js

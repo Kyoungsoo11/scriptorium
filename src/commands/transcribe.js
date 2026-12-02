@@ -39,8 +39,8 @@ async function cmdTranscribe(env, opts, files) {
   if (opts.title && files.length > 1) throw new UsageError('--title takes one input file; run once per file');
   const log = makeLog(opts);
   const options = transcriptionOptions(opts, env);
-  requireModels(env, options);
   const targets = transcribeTargets(env, opts, files);
+  requireModels(env, options);
   const store = opts.save === false ? null : openStore(env);
   const stream = streamer(opts);
   const results = [];

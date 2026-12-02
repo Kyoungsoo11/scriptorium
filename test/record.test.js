@@ -89,32 +89,49 @@ test('record --detach=true does not recursively fork itself', () => {
   }
 });
 
+function withFakeVad(fn) {
+  const sherpa = require('sherpa-onnx-node');
+  const origVad = sherpa.Vad;
+  sherpa.Vad = class FakeVad {
+    acceptWaveform() {}
+    isEmpty() { return true; }
+    isDetected() { return false; }
+    flush() {}
+  };
+  return Promise.resolve()
+    .then(fn)
+    .finally(() => {
+      sherpa.Vad = origVad;
+    });
+}
+
 test('cmdRecord marks note failed (not recording) when run.start() fails', async () => {
   const root = tmp('scriptorium-rec-start-fail-');
   const outDir = path.join(root, 'out');
-  const dataDir = path.join(root, 'data');
-  const env = resolveEnv({ 'data-dir': dataDir });
+  const env = makeFakeEnv(root);
   const origWhisperStart = Whisper.prototype.start;
   const origWhisperClose = Whisper.prototype.close;
   const origAddComponent = Store.prototype.addComponent;
   const before = listenerSnapshot();
   try {
-    Whisper.prototype.start = async () => ({ system: 'CPU' });
-    Whisper.prototype.close = () => {};
-    Store.prototype.addComponent = () => {
-      throw new Error('component insert failed');
-    };
-    await assert.rejects(
-      () => cmdRecord(env, { title: 'start-fail', 'output-dir': outDir, quiet: true }, []),
-      /component insert failed/,
-    );
-    const store = new Store(env.dbPath);
-    const notes = store.listNotes();
-    store.close();
-    assert.equal(notes.length, 1);
-    assert.equal(notes[0].status, 'failed');
-    assert.equal(fs.existsSync(path.join(outDir, 'start-fail.txt')), false);
-    assert.deepEqual(listenerSnapshot(), before);
+    await withFakeVad(async () => {
+      Whisper.prototype.start = async () => ({ system: 'CPU' });
+      Whisper.prototype.close = () => {};
+      Store.prototype.addComponent = () => {
+        throw new Error('component insert failed');
+      };
+      await assert.rejects(
+        () => cmdRecord(env, { title: 'start-fail', 'output-dir': outDir, quiet: true }, []),
+        /component insert failed/,
+      );
+      const store = new Store(env.dbPath);
+      const notes = store.listNotes();
+      store.close();
+      assert.equal(notes.length, 1);
+      assert.equal(notes[0].status, 'failed');
+      assert.equal(fs.existsSync(path.join(outDir, 'start-fail.txt')), false);
+      assert.deepEqual(listenerSnapshot(), before);
+    });
   } finally {
     Whisper.prototype.start = origWhisperStart;
     Whisper.prototype.close = origWhisperClose;
@@ -126,32 +143,33 @@ test('cmdRecord marks note failed (not recording) when run.start() fails', async
 test('cmdRecord marks note failed and removes signal listeners when capture.start() fails', async () => {
   const root = tmp('scriptorium-cap-start-fail-');
   const outDir = path.join(root, 'out');
-  const dataDir = path.join(root, 'data');
-  const env = resolveEnv({ 'data-dir': dataDir });
+  const env = makeFakeEnv(root);
   const origWhisperStart = Whisper.prototype.start;
   const origWhisperClose = Whisper.prototype.close;
   const origCaptureStart = Capture.prototype.start;
   const origCaptureStop = Capture.prototype.stop;
   const before = listenerSnapshot();
   try {
-    Whisper.prototype.start = async () => ({ system: 'CPU' });
-    Whisper.prototype.close = () => {};
-    Capture.prototype.start = async () => {
-      throw new Error('microphone unavailable');
-    };
-    Capture.prototype.stop = async () => {};
-    await assert.rejects(
-      () => cmdRecord(env, { title: 'cap-fail', 'output-dir': outDir, quiet: true }, []),
-      /microphone unavailable/,
-    );
-    const store = new Store(env.dbPath);
-    const notes = store.listNotes();
-    store.close();
-    assert.equal(notes.length, 1);
-    assert.equal(notes[0].status, 'failed');
-    assert.equal(fs.existsSync(path.join(outDir, 'cap-fail.wav')), false);
-    assert.equal(fs.existsSync(path.join(outDir, 'cap-fail.txt')), false);
-    assert.deepEqual(listenerSnapshot(), before);
+    await withFakeVad(async () => {
+      Whisper.prototype.start = async () => ({ system: 'CPU' });
+      Whisper.prototype.close = () => {};
+      Capture.prototype.start = async () => {
+        throw new Error('microphone unavailable');
+      };
+      Capture.prototype.stop = async () => {};
+      await assert.rejects(
+        () => cmdRecord(env, { title: 'cap-fail', 'output-dir': outDir, quiet: true }, []),
+        /microphone unavailable/,
+      );
+      const store = new Store(env.dbPath);
+      const notes = store.listNotes();
+      store.close();
+      assert.equal(notes.length, 1);
+      assert.equal(notes[0].status, 'failed');
+      assert.equal(fs.existsSync(path.join(outDir, 'cap-fail.wav')), false);
+      assert.equal(fs.existsSync(path.join(outDir, 'cap-fail.txt')), false);
+      assert.deepEqual(listenerSnapshot(), before);
+    });
   } finally {
     Whisper.prototype.start = origWhisperStart;
     Whisper.prototype.close = origWhisperClose;
@@ -164,8 +182,7 @@ test('cmdRecord marks note failed and removes signal listeners when capture.star
 test('cmdRecord handles async run.feed() rejection and wav.write() throw in capture data handler', async () => {
   const root = tmp('scriptorium-data-err-');
   const outDir = path.join(root, 'out');
-  const dataDir = path.join(root, 'data');
-  const env = resolveEnv({ 'data-dir': dataDir });
+  const env = makeFakeEnv(root);
   const origWhisperStart = Whisper.prototype.start;
   const origWhisperClose = Whisper.prototype.close;
   const origCaptureStart = Capture.prototype.start;
@@ -177,43 +194,45 @@ test('cmdRecord handles async run.feed() rejection and wav.write() throw in capt
   const onUnhandled = e => unhandled.push(e);
   process.on('unhandledRejection', onUnhandled);
   try {
-    Whisper.prototype.start = async () => ({ system: 'CPU' });
-    Whisper.prototype.close = () => {};
-    Capture.prototype.stop = async () => {};
+    await withFakeVad(async () => {
+      Whisper.prototype.start = async () => ({ system: 'CPU' });
+      Whisper.prototype.close = () => {};
+      Capture.prototype.stop = async () => {};
 
-    // Case 1: async run.feed() rejects
-    Capture.prototype.start = async function () {
-      setImmediate(() => this.emit('data', new Float32Array(1600)));
-      return { microphoneMuted: false };
-    };
-    TranscriptionRun.prototype.feed = async () => {
-      throw new Error('whisper pipe broke');
-    };
-    await assert.rejects(
-      () => cmdRecord(env, { title: 'feed-fail', 'output-dir': outDir, quiet: true }, []),
-      /whisper pipe broke/,
-    );
+      // Case 1: async run.feed() rejects
+      Capture.prototype.start = async function () {
+        setImmediate(() => this.emit('data', new Float32Array(1600)));
+        return { microphoneMuted: false };
+      };
+      TranscriptionRun.prototype.feed = async () => {
+        throw new Error('whisper pipe broke');
+      };
+      await assert.rejects(
+        () => cmdRecord(env, { title: 'feed-fail', 'output-dir': outDir, quiet: true }, []),
+        /whisper pipe broke/,
+      );
 
-    // Case 2: synchronous wav.write() throws
-    TranscriptionRun.prototype.feed = origFeed;
-    WavWriter.prototype.write = () => {
-      throw new Error('disk full');
-    };
-    await assert.rejects(
-      () => cmdRecord(env, { title: 'wav-fail', 'output-dir': outDir, quiet: true }, []),
-      /disk full/,
-    );
+      // Case 2: synchronous wav.write() throws
+      TranscriptionRun.prototype.feed = origFeed;
+      WavWriter.prototype.write = () => {
+        throw new Error('disk full');
+      };
+      await assert.rejects(
+        () => cmdRecord(env, { title: 'wav-fail', 'output-dir': outDir, quiet: true }, []),
+        /disk full/,
+      );
 
-    // Allow microtasks to settle and verify no unhandled rejections occurred
-    await new Promise(r => setImmediate(r));
-    assert.deepEqual(unhandled, []);
-    assert.deepEqual(listenerSnapshot(), before);
+      // Allow microtasks to settle and verify no unhandled rejections occurred
+      await new Promise(r => setImmediate(r));
+      assert.deepEqual(unhandled, []);
+      assert.deepEqual(listenerSnapshot(), before);
 
-    const store = new Store(env.dbPath);
-    const notes = store.listNotes();
-    store.close();
-    assert.equal(notes.length, 2);
-    assert.ok(notes.every(n => n.status === 'failed'));
+      const store = new Store(env.dbPath);
+      const notes = store.listNotes();
+      store.close();
+      assert.equal(notes.length, 2);
+      assert.ok(notes.every(n => n.status === 'failed'));
+    });
   } finally {
     process.off('unhandledRejection', onUnhandled);
     Whisper.prototype.start = origWhisperStart;
