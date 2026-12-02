@@ -19,6 +19,8 @@ function transcribeTargets(env, opts, files) {
   const targets = files.map(file => {
     const abs = path.resolve(file);
     if (!fs.existsSync(abs)) throw new UsageError(`No such file: ${file}`);
+    // a 0-byte file (e.g. a recording that never synced) would only fail later with an opaque decoder error
+    if (fs.statSync(abs).isFile() && fs.statSync(abs).size === 0) throw new UsageError(`Empty file (0 bytes): ${file}`);
     const title = opts.title || path.parse(abs).name;
     return { abs, title, txt: opts.text === false ? null : textPathFor(dir, title) };
   });

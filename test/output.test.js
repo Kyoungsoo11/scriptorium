@@ -86,13 +86,27 @@ test('transcribe checks every transcript name before starting, with the same exi
   const out = tmp('scriptorium-out-');
   const a = path.join(data, '강의.m4a');
   const b = path.join(data, '회의.m4a');
-  fs.writeFileSync(a, '');
-  fs.writeFileSync(b, '');
+  fs.writeFileSync(a, 'audio');
+  fs.writeFileSync(b, 'audio');
   fs.writeFileSync(path.join(out, '회의.txt'), 'old');
   const r = cli(['transcribe', a, b, '--data-dir', data], { SCRIPTORIUM_OUTPUT: out });
   assert.equal(r.status, NAME_TAKEN_EXIT, r.stderr);
   assert.match(r.stderr, /"회의" already exists/);
   assert.equal(fs.existsSync(path.join(out, '강의.txt')), false, 'nothing started');
+  fs.rmSync(data, { recursive: true, force: true });
+  fs.rmSync(out, { recursive: true, force: true });
+});
+
+test('transcribe refuses a 0-byte file before starting anything or creating a note', () => {
+  const data = tmp('scriptorium-data-');
+  const out = tmp('scriptorium-out-');
+  const empty = path.join(data, '음성 261130_160116.m4a');
+  fs.writeFileSync(empty, '');
+  const r = cli(['transcribe', empty, '--data-dir', data], { SCRIPTORIUM_OUTPUT: out });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /Empty file \(0 bytes\)/);
+  assert.equal(fs.existsSync(path.join(data, 'scriptorium.db')), false, 'no note was stored');
+  assert.equal(fs.existsSync(path.join(data, 'run')), false, 'nothing was started');
   fs.rmSync(data, { recursive: true, force: true });
   fs.rmSync(out, { recursive: true, force: true });
 });
