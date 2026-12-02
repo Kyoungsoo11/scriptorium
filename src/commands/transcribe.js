@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const { UsageError } = require('../store');
-const { decodeFile } = require('../native');
+const native = require('../native');
 const { TranscriptionRun } = require('../transcriber');
 const { writeFinished, TranscribeState } = require('../activity');
 const { outputDir, textPathFor, checkNames } = require('../output');
@@ -46,22 +46,41 @@ async function cmdTranscribe(env, opts, files) {
   const results = [];
   // Shown by the tray app while this runs.
   const activity = new TranscribeState(env, { count: files.length, files: targets.map(t => t.abs) });
-  // Ctrl+C or a kill from MCP: leave no state file behind and say the file did not finish.
+  // Ctrl+C or a kill from MCP: abort cleanly to save partial transcripts; second signal exits at once.
   let current = null;
+  let currentRun = null;
+  let abortController = null;
+  let interrupted = false;
+  const interruptError = () => Object.assign(new Error('interrupted'), { name: 'AbortError', exitCode: 130 });
   const onSignal = () => {
-    activity.close();
-    if (current) writeFinished(env, { kind: 'transcribe', ...current, ok: false, error: 'interrupted' });
-    process.exit(130);
+    if (interrupted) {
+      activity.close();
+      if (current) {
+        writeFinished(env, {
+          kind: 'transcribe',
+          ...current,
+          ok: false,
+          noteId: currentRun?.note?.id ?? null,
+          error: 'interrupted',
+        });
+      }
+      process.exit(130);
+    }
+    interrupted = true;
+    const err = interruptError();
+    abortController?.abort(err);
+    currentRun?.abort?.(err);
   };
   const signals = ['SIGINT', 'SIGTERM', 'SIGBREAK'];
   signals.forEach(s => process.on(s, onSignal));
   try {
     for (const [index, { abs, title, txt }] of targets.entries()) {
+      if (interrupted) throw interruptError();
       current = { id: `${process.pid}-${index}`, title };
       let total = null;
       if (txt) {
         fs.mkdirSync(path.dirname(txt), { recursive: true });
-        fs.writeFileSync(txt, '');  // claims the name while it runs
+        fs.writeFileSync(txt, ''); // claims the name while it runs
       }
       const run = new TranscriptionRun({
         env,
@@ -72,6 +91,8 @@ async function cmdTranscribe(env, opts, files) {
         onEvent: stream || undefined,
         textPath: txt,
       });
+      currentRun = run;
+      abortController = new AbortController();
       const started = Date.now();
       const tick = () =>
         activity.update({ totalSeconds: total, doneSeconds: Math.round(Math.min(run.transcribedSeconds, total ?? Infinity)) });
@@ -83,7 +104,9 @@ async function cmdTranscribe(env, opts, files) {
       const ticker = setInterval(tick, 2000);
       try {
         await run.start();
-        await decodeFile(env, abs, {
+        if (interrupted) throw interruptError();
+        await native.decodeFile(env, abs, {
+          signal: abortController.signal,
           onInfo: info => {
             total = info.duration > 0 ? info.duration : null;
             log(`transcribing ${path.basename(abs)}${total ? ` (${Math.round(total)} s)` : ''} on ${run.backend}, ${options.threads ?? 'default'} threads`);
@@ -91,6 +114,7 @@ async function cmdTranscribe(env, opts, files) {
           },
           onChunk: chunk => run.feed(chunk),
         });
+        if (interrupted) throw interruptError();
         clearInterval(ticker);
         activity.update({ phase: 'finishing' });
         const result = await run.finish();
@@ -103,13 +127,19 @@ async function cmdTranscribe(env, opts, files) {
         deliver(result, opts, { stream, title });
         writeFinished(env, { kind: 'transcribe', ...current, ok: true, noteId: result.noteId, textPath: txt });
         current = null;
+        currentRun = null;
+        abortController = null;
         results.push(result);
       } catch (err) {
         clearInterval(progress);
         clearInterval(ticker);
-        writeFinished(env, { kind: 'transcribe', ...current, ok: false, noteId: run.note?.id ?? null, error: err.message });
+        const finalErr = interrupted ? interruptError() : err;
+        if (txt && run.segments.length && run.note) run.attachFile('text', txt, { format: 'timed' });
+        writeFinished(env, { kind: 'transcribe', ...current, ok: false, noteId: run.note?.id ?? null, error: finalErr.message });
         current = null;
-        throw await run.fail(err);
+        currentRun = null;
+        abortController = null;
+        throw await run.fail(finalErr);
       }
     }
   } finally {

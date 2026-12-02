@@ -44,7 +44,7 @@ function alive(pid) {
 
 /** The JSON state files in <data>\run whose names start with prefix, with their path as `file`. */
 function stateFiles(env, prefix = 'recording-') {
-  if (!fs.existsSync(env.runDir)) return [];
+  if (!env?.runDir || !fs.existsSync(env.runDir)) return [];
   return fs
     .readdirSync(env.runDir)
     .filter(f => f.startsWith(prefix) && f.endsWith('.json'))

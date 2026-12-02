@@ -8,7 +8,7 @@ const path = require('node:path');
 const { UsageError } = require('../store');
 const { render, fromAltEntries } = require('../format');
 const { outputDir, isOwnFile } = require('../output');
-const { printJson, withStore, formatFor } = require('./common');
+const { printJson, withStore, formatFor, runningRecordings } = require('./common');
 
 /** A note with its transcript segments, speaker names and files. */
 function noteView(store, id) {
@@ -80,6 +80,9 @@ function renameSpeaker(env, noteId, speaker, name) {
 
 /** Deletes a note, and (unless keepFiles) the recording and transcript files Scriptorium made for it. */
 function deleteNote(env, id, { keepFiles = false, opts = {} } = {}) {
+  if (env?.runDir && runningRecordings(env).some(r => r.noteId === id)) {
+    throw new UsageError(`Note ${id} is currently recording; stop the recording before deleting it`);
+  }
   return withStore(env, store => {
     const files = store.deleteNote(id);
     const own = [env.recordingsDir, outputDir(opts)];

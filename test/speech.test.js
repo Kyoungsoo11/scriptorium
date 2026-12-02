@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { SR, ChunkPacker, toOriginalMs, mapSegments, uncoveredChunk, isSparse, isDuplicate, assignSpeakers, MAX_CHUNK } = require('../src/speech');
+const { SR, ChunkPacker, toOriginalMs, mapSegments, uncoveredChunk, uncoveredChunks, isSparse, isDuplicate, assignSpeakers, MAX_CHUNK } = require('../src/speech');
 const { FloatStream } = require('../src/native');
 
 const region = (startS, lenS) => ({ start: Math.round(startS * SR), samples: new Float32Array(Math.round(lenS * SR)).fill(0.1) });
@@ -125,4 +125,71 @@ test('minor speakers fold into the nearest main speaker', () => {
   assert.deepEqual(foldMinorSpeakers(turns).map(t => t.speaker), ['SPEAKER_00', 'SPEAKER_00', 'SPEAKER_01']);
   const two = [{ start: 0, end: 5000, speaker: 'SPEAKER_00' }, { start: 5000, end: 9000, speaker: 'SPEAKER_01' }];
   assert.deepEqual(foldMinorSpeakers(two), two);
+});
+
+test('uncoveredChunk and uncoveredChunks never exceed MAX_CHUNK when splitting pieces adds gaps', () => {
+  const p = new ChunkPacker();
+  p.add(region(0, 13.5));
+  p.add(region(20, 13.5));
+  const chunk = p.take();
+  assert.equal(chunk.audio.length, MAX_CHUNK);
+  const reply = {
+    segments: [
+      { start: 3000, end: 3100, tokStart: 3000, tokEnd: 3100, text: 'a' },
+      { start: 8000, end: 8100, tokStart: 8000, tokEnd: 8100, text: 'b' },
+      { start: 17500, end: 17600, tokStart: 17500, tokEnd: 17600, text: 'c' },
+      { start: 22500, end: 22600, tokStart: 22500, tokEnd: 22600, text: 'd' },
+    ],
+  };
+  const first = uncoveredChunk(chunk, reply);
+  assert.ok(first);
+  assert.ok(first.audio.length <= MAX_CHUNK, `uncoveredChunk exceeded MAX_CHUNK: ${first.audio.length}`);
+  const all = uncoveredChunks(chunk, reply);
+  assert.equal(all.length, 2);
+  for (const c of all) {
+    assert.equal(c.retry, true);
+    assert.ok(c.audio.length <= MAX_CHUNK, `retry chunk exceeded MAX_CHUNK: ${c.audio.length}`);
+  }
+  const recoveredSamples = all.reduce((sum, c) => sum + c.pieces.reduce((a, x) => a + x.length, 0), 0);
+  assert.equal(recoveredSamples, Math.round(23.4 * SR));
+});
+
+test('SpeechDetector honors threshold 0 using nullish coalescing and defaults cleanly', () => {
+  const speechPath = require.resolve('../src/speech');
+  const sherpaPath = require.resolve('sherpa-onnx-node');
+  const origSpeech = require.cache[speechPath];
+  const origSherpa = require.cache[sherpaPath];
+  const origEnv = process.env.SCRIPTORIUM_VAD_THRESHOLD;
+  const thresholds = [];
+  try {
+    require.cache[sherpaPath] = {
+      id: sherpaPath,
+      filename: sherpaPath,
+      loaded: true,
+      exports: {
+        Vad: class {
+          constructor(cfg) {
+            thresholds.push(cfg.sileroVad.threshold);
+          }
+        },
+      },
+    };
+    delete require.cache[speechPath];
+    const { SpeechDetector } = require('../src/speech');
+    delete process.env.SCRIPTORIUM_VAD_THRESHOLD;
+    new SpeechDetector({ vadModel: 'm.onnx' }, { threshold: 0 });
+    new SpeechDetector({ vadModel: 'm.onnx' });
+    process.env.SCRIPTORIUM_VAD_THRESHOLD = '0';
+    new SpeechDetector({ vadModel: 'm.onnx' });
+    process.env.SCRIPTORIUM_VAD_THRESHOLD = 'not-a-number';
+    new SpeechDetector({ vadModel: 'm.onnx' });
+    assert.deepEqual(thresholds, [0, 0.15, 0, 0.15]);
+  } finally {
+    if (origEnv === undefined) delete process.env.SCRIPTORIUM_VAD_THRESHOLD;
+    else process.env.SCRIPTORIUM_VAD_THRESHOLD = origEnv;
+    if (origSherpa) require.cache[sherpaPath] = origSherpa;
+    else delete require.cache[sherpaPath];
+    if (origSpeech) require.cache[speechPath] = origSpeech;
+    else delete require.cache[speechPath];
+  }
 });

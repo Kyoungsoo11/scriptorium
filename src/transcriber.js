@@ -8,21 +8,46 @@
 // Partial transcripts are saved while it runs, so an interrupted run keeps what it had.
 
 const { Whisper } = require('./native');
+const speech = require('./speech');
 const {
   SR,
   SpeechDetector,
   ChunkPacker,
   mapSegments,
-  uncoveredChunk,
+  uncoveredChunks,
   isDuplicate,
   isSparse,
   keepRetrySegment,
-  diarize,
   assignSpeakers,
   concat,
-} = require('./speech');
+} = speech;
 const fs = require('node:fs');
 const { toAltEntries, render } = require('./format');
+
+function waitProcessExit(proc, timeoutMs = 2000) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve();
+  return new Promise(resolve => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      proc.off?.('close', finish);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      try {
+        if (proc.exitCode === null && proc.signalCode === null) proc.kill?.();
+      } catch {
+        // ignore
+      }
+      finish();
+    }, timeoutMs);
+    timer.unref?.();
+    proc.once?.('close', finish);
+    if (typeof proc.once !== 'function') finish();
+  });
+}
 
 const SAVE_EVERY_MS = 2000;
 /**
@@ -71,6 +96,7 @@ class TranscriptionRun {
     });
     this.log('loading speech recognizer');
     const ready = await this.whisper.start();
+    if (this.error) throw this.error;
     this.backend = /VULKAN = 1|Vulkan/i.test(ready.system || '') && this.options.useGpu !== false ? 'vulkan' : 'cpu';
     this.detector = new SpeechDetector(this.env, { threshold: this.options.vadThreshold });
     this.packer = new ChunkPacker();
@@ -135,8 +161,7 @@ class TranscriptionRun {
         this.segments = [...this.segments, ...segs].sort((a, b) => a.start - b.start);
         if (!chunk.retry) {
           this.language = reply.lang || this.language;
-          const missed = uncoveredChunk(chunk, reply);
-          if (missed) {
+          for (const missed of uncoveredChunks(chunk, reply)) {
             this.retries = (this.retries || 0) + missed.pieces.length;
             this.submit(missed);
           }
@@ -191,23 +216,42 @@ class TranscriptionRun {
   }
 
   /**
-   * Writes the transcript file. A failure (the file opened with a lock, a full disk) is logged
-   * once and does not stop the run: the note in the database still has everything.
+   * Writes the transcript file atomically via temp file + rename (falling back to direct write if
+   * another process holds the target open on Windows). A failure is logged once and does not stop
+   * the run: the note in the database still has everything.
    */
   writeText() {
     if (!this.textPath) return;
+    const content = render(this.publicSegments(), 'timed');
+    const tmp = `${this.textPath}.${process.pid}.tmp`;
     try {
-      fs.writeFileSync(this.textPath, render(this.publicSegments(), 'timed'));
+      fs.writeFileSync(tmp, content);
+      try {
+        fs.renameSync(tmp, this.textPath);
+      } catch (e) {
+        try {
+          fs.rmSync(tmp, { force: true });
+        } catch {
+          // ignore
+        }
+        if (!['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e;
+        fs.writeFileSync(this.textPath, content);
+      }
       this.textWarned = false;
     } catch (e) {
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        // ignore
+      }
       if (!this.textWarned) this.log(`warning: could not write ${this.textPath}: ${e.message}`);
       this.textWarned = true;
     }
   }
 
-  attachFile(type, filePath, metadata) {
+  attachFile(type, filePath, metadata, title = type === 'text' ? 'Transcript' : 'Recording') {
     if (!this.store || !this.note) return null;
-    return this.store.addComponent({ noteId: this.note.id, type, title: 'Recording', filePath, metadata });
+    return this.store.addComponent({ noteId: this.note.id, type, title, filePath, metadata });
   }
 
   async finish() {
@@ -218,6 +262,8 @@ class TranscriptionRun {
     this.submit(this.packer.take());
     while (this.inFlight.size) await Promise.race(this.inFlight);
     if (this.error) throw this.error;
+    // Free Whisper's process memory (~725 MB - 1 GB) before speaker diarization loads its models.
+    this.close();
 
     let speakers = [];
     if (this.options.diarize && this.options.speakers === 1 && this.segments.length) {
@@ -225,25 +271,32 @@ class TranscriptionRun {
       speakers = ['SPEAKER_00'];
       this.emitChanges();
     } else if (this.separates && this.segments.length) {
+      if (this.whisper?.proc && this.whisper.proc.exitCode === null) {
+        await waitProcessExit(this.whisper.proc, 2000);
+      }
+      if (this.error) throw this.error;
       this.log('separating speakers');
       const t0 = Date.now();
-      const turns = diarize(this.env, concat(this.audio), {
+      let fullAudio = concat(this.audio);
+      this.audio = [];
+      const turns = speech.diarize(this.env, fullAudio, {
         speakers: this.options.speakers,
         threads: this.options.threads || 8,
       });
-      this.audio = [];
+      fullAudio = null;
       this.segments = assignSpeakers(this.segments, turns);
       speakers = [...new Set(this.segments.map(s => s.speaker))];
       this.log(`speakers: ${speakers.length} (${((Date.now() - t0) / 1000).toFixed(1)} s)`);
       this.emitChanges();
     }
+    this.audio = [];
+    if (this.error) throw this.error;
     this.save(true);
     if (this.store && this.transcript) {
       this.store.updateComponent(this.transcript.id, {
         metadata: { ...this.transcript.metadata, language: this.language || this.options.language || 'auto' },
       });
     }
-    this.close();
     return {
       noteId: this.note?.id ?? null,
       title: this.noteSpec.title,
@@ -256,9 +309,17 @@ class TranscriptionRun {
     };
   }
 
+  /** Aborts the run (for signal interruption) so pending Whisper jobs reject promptly. */
+  abort(err = new Error('interrupted')) {
+    clearInterval(this.liveTimer);
+    this.error = this.error || err;
+    this.whisper?.close({ force: true });
+  }
+
   /** Keeps the partial transcript and marks the note failed. */
   async fail(err) {
     clearInterval(this.liveTimer);
+    this.audio = [];
     try {
       this.save();
       // nothing was transcribed: leave no empty transcript file behind

@@ -4,32 +4,46 @@
 const fs = require('node:fs');
 
 const SAMPLE_RATE = 16000;
+const HEADER_PATCH_BYTES = SAMPLE_RATE * 2 * 10; // patch header every ~10 s of 16-bit mono PCM
 
 // ---- WAV output --------------------------------------------------------------
 
-/** Streams 16-bit PCM mono WAV; the header is patched with the final size on close. */
+/** Streams 16-bit PCM mono WAV; the header is patched periodically and on close. */
 class WavWriter {
-  constructor(file) {
+  constructor(file, { headerPatchBytes = HEADER_PATCH_BYTES } = {}) {
     this.file = file;
     this.fd = fs.openSync(file, 'w');
     this.bytes = 0;
-    fs.writeSync(this.fd, header(0));
+    this.lastPatchedBytes = 0;
+    this.headerPatchBytes = headerPatchBytes;
+    fs.writeSync(this.fd, header(0), 0, 44, 0);
   }
 
   write(samples) {
+    if (this.fd === null) throw new Error('WavWriter is closed');
+    if (!samples.length) return;
     const buf = Buffer.alloc(samples.length * 2);
     for (let i = 0; i < samples.length; i++) {
       const v = Math.max(-1, Math.min(1, samples[i]));
       buf.writeInt16LE(Math.round(v < 0 ? v * 0x8000 : v * 0x7fff), i * 2);
     }
-    fs.writeSync(this.fd, buf);
+    fs.writeSync(this.fd, buf, 0, buf.length, 44 + this.bytes);
     this.bytes += buf.length;
+    if (this.bytes - this.lastPatchedBytes >= this.headerPatchBytes) {
+      this.flushHeader();
+    }
+  }
+
+  flushHeader() {
+    if (this.fd === null) return;
+    fs.writeSync(this.fd, header(this.bytes), 0, 44, 0);
+    this.lastPatchedBytes = this.bytes;
   }
 
   close() {
     if (this.fd === null) return { path: this.file, seconds: this.bytes / 2 / SAMPLE_RATE };
     try {
-      fs.writeSync(this.fd, header(this.bytes), 0, 44, 0);
+      this.flushHeader();
       return { path: this.file, seconds: this.bytes / 2 / SAMPLE_RATE };
     } finally {
       fs.closeSync(this.fd);
@@ -64,4 +78,4 @@ function rms(samples) {
   return Math.sqrt(s / Math.max(1, samples.length));
 }
 
-module.exports = { SAMPLE_RATE, WavWriter, rms };
+module.exports = { SAMPLE_RATE, HEADER_PATCH_BYTES, WavWriter, rms };

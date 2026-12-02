@@ -16,9 +16,15 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const NOTICE_TTL_MS = 7 * 24 * 3600 * 1000;
+const RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const pendingAsyncWrites = new Map();
 
 function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function sleepAsync(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 /**
@@ -35,13 +41,52 @@ function writeJsonAtomic(file, data) {
       fs.renameSync(tmp, file);
       return;
     } catch (e) {
-      if (!['EPERM', 'EBUSY', 'EACCES'].includes(e.code) || attempt >= 20) {
+      if (!RETRY_CODES.has(e.code) || attempt >= 20) {
         fs.rmSync(tmp, { force: true });
         throw e;
       }
       sleepSync(50);
     }
   }
+}
+
+async function writeJsonAtomicOnce(file, data) {
+  await fs.promises.mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  await fs.promises.writeFile(tmp, JSON.stringify(data));
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await fs.promises.rename(tmp, file);
+      return;
+    } catch (e) {
+      if (!RETRY_CODES.has(e.code) || attempt >= 20) {
+        await fs.promises.rm(tmp, { force: true }).catch(() => {});
+        throw e;
+      }
+      await sleepAsync(50);
+    }
+  }
+}
+
+/**
+ * Non-blocking, per-file serialized variant of writeJsonAtomic for live loops so Windows rename
+ * retries yield to the event loop instead of blocking with Atomics.wait.
+ */
+function writeJsonAtomicAsync(file, data) {
+  const key = path.resolve(file);
+  const prev = pendingAsyncWrites.get(key) || Promise.resolve();
+  const next = prev.catch(() => {}).then(() => writeJsonAtomicOnce(file, data));
+  pendingAsyncWrites.set(key, next);
+  const cleanup = () => {
+    if (pendingAsyncWrites.get(key) === next) pendingAsyncWrites.delete(key);
+  };
+  next.then(cleanup, cleanup);
+  return next;
+}
+
+/** Waits for any queued writeJsonAtomicAsync writes targeting `file` to settle. */
+function flushJsonAtomic(file) {
+  return (pendingAsyncWrites.get(path.resolve(file)) || Promise.resolve()).catch(() => {});
 }
 
 function pruneOldNotices(runDir) {
@@ -100,4 +145,4 @@ class TranscribeState {
   }
 }
 
-module.exports = { writeJsonAtomic, writeFinished, TranscribeState };
+module.exports = { writeJsonAtomic, writeJsonAtomicAsync, flushJsonAtomic, writeFinished, TranscribeState };

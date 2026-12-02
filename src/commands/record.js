@@ -13,7 +13,7 @@ const { WavWriter, rms } = require('../audio');
 const { Capture } = require('../native');
 const { TranscriptionRun } = require('../transcriber');
 const { fromAltEntries } = require('../format');
-const { writeJsonAtomic, writeFinished } = require('../activity');
+const { writeJsonAtomicAsync, flushJsonAtomic, writeFinished } = require('../activity');
 const { outputDir, recordingPaths, checkNames, takenNames, defaultTitle } = require('../output');
 const {
   GLOBAL_VALUES,
@@ -337,33 +337,51 @@ async function cmdRecord(env, opts, argv) {
     const audioState = { microphoneMuted: null, microphoneSilent: false, app: null, appExited: false };
     let stateReady = false;
     let phase = 'recording';
+    let statePending = null;
+    let stateWriting = false;
+    let stateWritePromise = Promise.resolve();
     // Never throws: it runs inside capture event handlers, and a failed status update must not stop
-    // the recording (writeJsonAtomic already retries while a reader holds the file).
+    // the recording (writeJsonAtomicAsync retries without blocking the event loop).
     const writeState = () => {
-      if (!stateReady) return;
+      if (!stateReady) return stateWritePromise;
       const warnings = audioWarnings(audioState);
-      try {
-        writeJsonAtomic(statePath, {
-          kind: 'recording',
-          phase,
-          pid: process.pid,
-          noteId: run.note?.id ?? null,
-          title,
-          startedAt: startedAt.toISOString(),
-          // recorded time = now - startedAt - pausedMs - (now - pausedAt while paused)
-          paused,
-          pausedAt: pausedAt ? new Date(pausedAt).toISOString() : null,
-          pausedMs,
-          audioPath: wav?.file ?? null,
-          textPath: paths.txt,
-          lastText,
-          duration,
-          audio: audioState,
-          ...(warnings.length ? { warnings } : {}),
-        });
-      } catch (e) {
-        log(`warning: could not update ${statePath}: ${e.message}`);
+      statePending = {
+        kind: 'recording',
+        phase,
+        pid: process.pid,
+        noteId: run.note?.id ?? null,
+        title,
+        startedAt: startedAt.toISOString(),
+        // recorded time = now - startedAt - pausedMs - (now - pausedAt while paused)
+        paused,
+        pausedAt: pausedAt ? new Date(pausedAt).toISOString() : null,
+        pausedMs,
+        audioPath: wav?.file ?? null,
+        textPath: paths.txt,
+        lastText,
+        duration,
+        audio: audioState,
+        ...(warnings.length ? { warnings } : {}),
+      };
+      if (!stateWriting) {
+        stateWriting = true;
+        stateWritePromise = (async () => {
+          try {
+            while (statePending) {
+              const next = statePending;
+              statePending = null;
+              try {
+                await writeJsonAtomicAsync(statePath, next);
+              } catch (e) {
+                log(`warning: could not update ${statePath}: ${e.message}`);
+              }
+            }
+          } finally {
+            stateWriting = false;
+          }
+        })();
       }
+      return stateWritePromise;
     };
     const finished = (ok, extra) =>
       writeFinished(env, { kind: 'recording', id, title, ok, noteId: run.note?.id ?? null, ...extra });
@@ -495,6 +513,8 @@ async function cmdRecord(env, opts, argv) {
       finished(false, { error: err.message });
       throw await run.fail(err);
     } finally {
+      await stateWritePromise;
+      await flushJsonAtomic(statePath);
       fs.rmSync(statePath, { force: true });
       fs.rmSync(stopFile, { force: true });
       fs.rmSync(pauseFile, { force: true });

@@ -7,7 +7,7 @@ const path = require('node:path');
 
 const { parseArgs, stripFlags, parseDuration } = require('../src/args');
 const { toAltEntries, fromAltEntries, render, clock } = require('../src/format');
-const { WavWriter } = require('../src/audio');
+const { WavWriter, HEADER_PATCH_BYTES, SAMPLE_RATE } = require('../src/audio');
 const { Store } = require('../src/store');
 
 test('parseArgs handles values, flags, negations and positionals', () => {
@@ -73,6 +73,45 @@ test('WavWriter writes a valid header', () => {
   assert.equal(buf.readUInt32LE(40), 32000);
   assert.equal(buf.readInt16LE(44), Math.round(0.5 * 0x7fff));
   fs.rmSync(file);
+});
+
+test('WavWriter patches header periodically and on flushHeader() so crashed recordings remain valid', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptorium-wav-patch-'));
+  const file = path.join(dir, 'crash.wav');
+  const w = new WavWriter(file);
+  try {
+    assert.equal(HEADER_PATCH_BYTES, SAMPLE_RATE * 2 * 10);
+    // Write 10 seconds in 1 s chunks -> triggers automatic header patch at 10 s without close()
+    for (let s = 0; s < 10; s++) {
+      w.write(new Float32Array(SAMPLE_RATE).fill(s === 9 ? 0.25 : 0.5));
+    }
+    const after10s = fs.readFileSync(file);
+    assert.equal(after10s.length, 44 + HEADER_PATCH_BYTES);
+    assert.equal(after10s.readUInt32LE(4), 36 + HEADER_PATCH_BYTES);
+    assert.equal(after10s.readUInt32LE(40), HEADER_PATCH_BYTES);
+
+    // Write 1 more second after the periodic patch: must write at offset 44 + 10s, not overwrite offset 44
+    w.write(new Float32Array(SAMPLE_RATE).fill(-0.25));
+    const beforeFlush = fs.readFileSync(file);
+    assert.equal(beforeFlush.length, 44 + SAMPLE_RATE * 2 * 11);
+    assert.equal(beforeFlush.readInt16LE(44), Math.round(0.5 * 0x7fff));
+    assert.equal(beforeFlush.readInt16LE(44 + SAMPLE_RATE * 2 * 10), Math.round(-0.25 * 0x8000));
+
+    // Explicit flushHeader() updates header sizes before close()
+    w.flushHeader();
+    const afterFlush = fs.readFileSync(file);
+    assert.equal(afterFlush.readUInt32LE(4), 36 + SAMPLE_RATE * 2 * 11);
+    assert.equal(afterFlush.readUInt32LE(40), SAMPLE_RATE * 2 * 11);
+
+    assert.equal(w.close().seconds, 11);
+  } finally {
+    try {
+      w.close();
+    } catch {
+      // already closed
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('Store keeps notes, transcripts and search', () => {
@@ -155,6 +194,36 @@ test('writeJsonAtomic waits out a reader that holds the file open (Windows renam
   assert.deepEqual(fs.readdirSync(dir), ['recording-x.json']);
   await new Promise(r => holder.once('exit', r));
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('writeJsonAtomicAsync serializes writes and retries EPERM without blocking the event loop', async () => {
+  const { spawn } = require('node:child_process');
+  const { writeJsonAtomicAsync, flushJsonAtomic } = require('../src/activity');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptorium-atomic-async-'));
+  const file = path.join(dir, 'recording-async.json');
+  fs.writeFileSync(file, '{"v":0}');
+  const holder = spawn(process.execPath, [
+    '-e',
+    `const fs=require('fs');const fd=fs.openSync(${JSON.stringify(file)},'r');process.stdout.write('open');setTimeout(()=>fs.closeSync(fd),250);`,
+  ]);
+  const holderExit = holder.exitCode !== null ? Promise.resolve() : new Promise(r => holder.once('exit', r));
+  await new Promise(r => holder.stdout.once('data', r));
+
+  let ticks = 0;
+  const timer = setInterval(() => ticks++, 25);
+  try {
+    const p1 = writeJsonAtomicAsync(file, { v: 1 });
+    const p2 = writeJsonAtomicAsync(file, { v: 2 });
+    await Promise.all([p1, p2]);
+    await flushJsonAtomic(file);
+    assert.ok(ticks >= 3, `expected event loop to keep ticking during async retry, got ${ticks}`);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { v: 2 });
+    assert.deepEqual(fs.readdirSync(dir), ['recording-async.json']);
+  } finally {
+    clearInterval(timer);
+    await holderExit;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('record --detach rejects a bad option before starting anything', () => {

@@ -39,6 +39,7 @@
 #include <io.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -136,56 +137,102 @@ template <class T> struct Com {
     operator T *() const { return p; }
 };
 
-// ---- streaming resampler (windowed sinc) -------------------------------------------------------
+// ---- streaming resampler (windowed sinc, polyphase LUT) ----------------------------------------
 
 class Resampler {
 public:
-    Resampler(int inRate, int outRate) : step_((double)inRate / outRate) {
-        cutoff_ = std::min(1.0, (double)outRate / inRate) * 0.95;
+    Resampler(int inRate, int outRate)
+        : step_((double)std::max(1, inRate) / std::max(1, outRate)),
+          cutoff_(std::min(1.0, (double)std::max(1, outRate) / std::max(1, inRate)) * 0.95) {
+        if (step_ != 1.0) {
+            table_.resize(PHASES + 1);
+            for (int p = 0; p <= PHASES; p++) {
+                double frac = (double)p / PHASES;
+                double tmp[TAPS];
+                double wsum = 0.0;
+                for (int t = 0; t < TAPS; t++) {
+                    int m = t - (H - 1);
+                    double x = frac - (double)m;
+                    double s = (std::fabs(x) < 1e-12) ? 1.0 : std::sin(PI * cutoff_ * x) / (PI * cutoff_ * x);
+                    double w = 0.42 + 0.5 * std::cos(PI * x / H) + 0.08 * std::cos(2.0 * PI * x / H);
+                    tmp[t] = cutoff_ * s * w;
+                    wsum += tmp[t];
+                }
+                double inv = (wsum != 0.0) ? (1.0 / wsum) : 0.0;
+                for (int t = 0; t < TAPS; t++) table_[p][t] = (float)(tmp[t] * inv);
+            }
+        }
     }
     // Appends resampled output of `in` (mono) to `out`.
     void process(const float *in, size_t n, std::vector<float> &out) {
-        buf_.insert(buf_.end(), in, in + n);
         if (step_ == 1.0) {
-            out.insert(out.end(), buf_.begin(), buf_.end());
-            base_ += (double)buf_.size();
-            buf_.clear();
+            out.insert(out.end(), in, in + n);
             return;
         }
+        buf_.insert(buf_.end(), in, in + n);
         for (;;) {
-            double rel = pos_ - base_;
-            long long center = (long long)std::floor(rel);
+            long long center = (long long)std::floor(pos_);
             if (center + H >= (long long)buf_.size()) break;
-            double acc = 0, wsum = 0;
-            for (long long k = center - H + 1; k <= center + H; k++) {
-                double x = rel - (double)k;
-                double s = (x == 0) ? 1.0 : std::sin(PI * cutoff_ * x) / (PI * cutoff_ * x);
-                double w = 0.42 + 0.5 * std::cos(PI * x / H) + 0.08 * std::cos(2 * PI * x / H);
-                double c = cutoff_ * s * w;
-                float v = (k >= 0) ? buf_[(size_t)k] : 0.f;
-                acc += c * v;
-                wsum += c;
+            double frac = std::max(0.0, std::min(1.0, pos_ - (double)center));
+            double fidx = frac * PHASES;
+            int p = (int)fidx;
+            if (p >= PHASES) {
+                p = PHASES - 1;
+                fidx = (double)PHASES;
             }
-            out.push_back((float)(wsum != 0 ? acc / wsum : 0));
+            float alpha = (float)(fidx - p);
+            const float *c0 = table_[p].data();
+            const float *c1 = table_[p + 1].data();
+            long long startK = center - (H - 1);
+            float acc0 = 0.f, acc1 = 0.f;
+            if (startK >= 0) {
+                const float *src = buf_.data() + startK;
+                if (alpha == 0.f) {
+                    for (int t = 0; t < TAPS; t++) acc0 += c0[t] * src[t];
+                } else {
+                    for (int t = 0; t < TAPS; t++) {
+                        float v = src[t];
+                        acc0 += c0[t] * v;
+                        acc1 += c1[t] * v;
+                    }
+                }
+            } else {
+                for (int t = 0; t < TAPS; t++) {
+                    long long k = startK + t;
+                    float v = (k >= 0) ? buf_[(size_t)k] : 0.f;
+                    acc0 += c0[t] * v;
+                    acc1 += c1[t] * v;
+                }
+            }
+            out.push_back(alpha == 0.f ? acc0 : acc0 + alpha * (acc1 - acc0));
             pos_ += step_;
         }
-        // Drop input no longer needed (keep H samples of history before the next center).
-        long long keep = (long long)std::floor(pos_ - base_) - H;
-        if (keep > 0) {
-            buf_.erase(buf_.begin(), buf_.begin() + (size_t)std::min<long long>(keep, (long long)buf_.size()));
-            base_ += (double)keep;
+        // Advance read index and compact only when dead prefix is sizable (avoids O(n) memmove per call).
+        long long keep = (long long)std::floor(pos_) - H;
+        if (keep > (long long)head_) {
+            head_ = (size_t)std::min<long long>(keep, (long long)buf_.size());
+            if (head_ >= 4096 && head_ * 2 >= buf_.size()) {
+                buf_.erase(buf_.begin(), buf_.begin() + (ptrdiff_t)head_);
+                pos_ -= (double)head_;
+                head_ = 0;
+            }
         }
     }
     void flush(std::vector<float> &out) {
+        if (step_ == 1.0) return;
         std::vector<float> pad(H * 2, 0.f);
         process(pad.data(), pad.size(), out);
     }
 
 private:
     static const int H = 24;
+    static const int TAPS = H * 2;
+    static const int PHASES = 256;
     double step_, cutoff_;
-    double pos_ = 0, base_ = 0;
+    double pos_ = 0;
+    size_t head_ = 0;
     std::vector<float> buf_;
+    std::vector<std::array<float, TAPS>> table_;
 };
 
 // ---- devices ------------------------------------------------------------------------------------
@@ -720,6 +767,12 @@ struct Source {
                         size_t k = (size_t)i * channels + c;
                         if (isFloat) s += ((const float *)data)[k];
                         else if (bits == 16) s += ((const int16_t *)data)[k] / 32768.f;
+                        else if (bits == 24) {
+                            const BYTE *p = data + k * 3;
+                            uint32_t u = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+                            int32_t v = (int32_t)((u & 0x800000u) ? (u | 0xFF000000u) : u);
+                            s += v / 8388608.f;
+                        }
                         else if (bits == 32) s += ((const int32_t *)data)[k] / 2147483648.f;
                     }
                     mono[i] = s / channels;
@@ -741,6 +794,16 @@ struct Source {
         }
     }
 };
+
+static inline float softLimit(float v) {
+    if (!std::isfinite(v)) return 0.f;
+    constexpr float KNEE = 0.8f;
+    constexpr float HEADROOM = 1.0f - KNEE;
+    float a = std::fabs(v);
+    if (a <= KNEE) return v;
+    float y = KNEE + HEADROOM * std::tanh((a - KNEE) / HEADROOM);
+    return std::copysign(std::min(1.0f, y), v);
+}
 
 static int cmdCapture(const std::wstring &micArg, bool useSystem, const std::wstring &appArg) {
     bool useMic = micArg != L"none";
@@ -863,19 +926,26 @@ static int cmdCapture(const std::wstring &micArg, bool useSystem, const std::wst
                     v += sys.q.front();
                     sys.q.pop_front();
                 }
-                out[i] = std::max(-1.f, std::min(1.f, v));
+                out[i] = softLimit(v);
             }
         } else {
             // Loopback delivers nothing while nothing plays: keep time with the wall clock,
-            // 100 ms behind to let late packets arrive.
-            long long due = (long long)((GetTickCount64() - start) * (SR / 1000)) - SR / 10 - (long long)emitted;
+            // 100 ms behind to let late packets arrive. Clamp large jumps (e.g. after PC sleep).
+            const long long MAX_DUE = SR;
+            ULONGLONG t = GetTickCount64();
+            long long due = (long long)((t - start) * (SR / 1000)) - SR / 10 - (long long)emitted;
+            if (due > MAX_DUE) {
+                due = MAX_DUE;
+                ULONGLONG expectedMs = (ULONGLONG)((emitted + (unsigned long long)due + SR / 10) / (SR / 1000));
+                start = (t >= expectedMs) ? (t - expectedMs) : 0;
+            }
             for (long long i = 0; i < due; i++) {
                 float v = 0;
                 if (!sys.q.empty()) {
                     v = sys.q.front();
                     sys.q.pop_front();
                 }
-                out.push_back(v);
+                out.push_back(softLimit(v));
             }
         }
         while (sys.q.size() > MAX_SYS_BACKLOG) sys.q.pop_front();

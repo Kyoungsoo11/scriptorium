@@ -60,21 +60,34 @@ function listApps(env) {
 
 /**
  * Decodes a media file to 16 kHz mono float. onInfo gets { duration, sourceRate, channels };
- * onChunk is awaited before more is read (backpressure).
+ * onChunk is awaited before more is read (backpressure). Passing an AbortSignal terminates decoding early.
  */
-function decodeFile(env, file, { onInfo, onChunk }) {
+function decodeFile(env, file, { onInfo, onChunk, signal } = {}) {
   return new Promise((resolve, reject) => {
+    const abortErr = () => signal?.reason || Object.assign(new Error('interrupted'), { name: 'AbortError' });
+    if (signal?.aborted) return reject(abortErr());
     const p = childProcess.spawn(env.coreExe, ['decode', file], { windowsHide: true });
     const fs = new FloatStream();
     let errors = [];
     let chain = Promise.resolve();
     let failed = null;
     let samples = 0;
+    const onAbort = () => {
+      if (!failed) failed = abortErr();
+      try {
+        p.kill();
+      } catch {
+        // ignore
+      }
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const cleanup = () => signal?.removeEventListener('abort', onAbort);
     jsonLines(p.stderr, msg => {
       if (msg.duration !== undefined) onInfo?.(msg);
       else if (msg.error) errors.push(msg.error);
     });
     p.stdout.on('data', chunk => {
+      if (failed) return;
       const arr = fs.push(chunk);
       if (!arr) return;
       samples += arr.length;
@@ -84,13 +97,23 @@ function decodeFile(env, file, { onInfo, onChunk }) {
           if (!failed) return onChunk(arr, samples);
         })
         .catch(e => {
-          failed = e;
-          p.kill();
+          failed = failed || e;
+          try {
+            p.kill();
+          } catch {
+            // ignore
+          }
         })
-        .finally(() => p.stdout.resume());
+        .finally(() => {
+          if (!p.stdout.destroyed) p.stdout.resume();
+        });
     });
-    p.on('error', reject);
+    p.on('error', err => {
+      cleanup();
+      reject(failed || err);
+    });
     p.on('close', code => {
+      cleanup();
       chain.then(() => {
         if (failed) return reject(failed);
         if (code !== 0) return reject(new Error(errors.join('; ') || `could not decode ${file} (exit ${code})`));
@@ -257,13 +280,22 @@ class Whisper {
     });
   }
 
-  close() {
+  close({ force = false } = {}) {
     this.closed = true;
-    if (this.proc && this.proc.exitCode === null && !this.proc.stdin.destroyed) {
-      try {
-        this.proc.stdin.end();
-      } catch {
-        // ignore
+    if (this.proc && this.proc.exitCode === null && this.proc.signalCode === null) {
+      if (!this.proc.stdin.destroyed) {
+        try {
+          this.proc.stdin.end();
+        } catch {
+          // ignore
+        }
+      }
+      if (force) {
+        try {
+          this.proc.kill();
+        } catch {
+          // ignore
+        }
       }
     }
   }

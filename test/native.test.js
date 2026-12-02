@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { resolveEnv } = require('../src/env');
-const { Whisper } = require('../src/native');
+const { Whisper, decodeFile } = require('../src/native');
 const { TranscriptionRun } = require('../src/transcriber');
 
 function withFakeCoreSpawn(script, fn) {
@@ -139,5 +139,106 @@ test('scriptorium-core.exe handles decode errors and process-loopback capture cl
     assert.match(stderr, /"event":"stopped"/);
   } finally {
     dummy.kill();
+  }
+});
+
+test('decodeFile cancels immediately on pre-aborted or mid-decode AbortSignal', async () => {
+  const pre = new AbortController();
+  pre.abort(new Error('already aborted'));
+  await assert.rejects(() => decodeFile({ coreExe: 'unused' }, 'f.wav', { signal: pre.signal }), /already aborted/);
+
+  const script = `
+    process.stderr.write(JSON.stringify({ duration: 10, sourceRate: 16000, channels: 1 }) + '\\n');
+    const chunk = Buffer.from(new Float32Array(1600).buffer);
+    const t = setInterval(() => process.stdout.write(chunk), 20);
+    process.on('SIGTERM', () => { clearInterval(t); process.exit(0); });
+  `;
+  const ac = new AbortController();
+  let chunks = 0;
+  await withFakeCoreSpawn(script, async () => {
+    await assert.rejects(
+      () =>
+        decodeFile({ coreExe: 'fake' }, 'f.wav', {
+          signal: ac.signal,
+          onChunk: () => {
+            chunks++;
+            if (chunks === 2) ac.abort(new Error('interrupted'));
+          },
+        }),
+      /interrupted/,
+    );
+  });
+  assert.equal(chunks, 2);
+});
+
+test('scriptorium-core.exe resampler matches expected output count, quality, alias rejection, and speed', t => {
+  const core = resolveEnv().coreExe;
+  if (process.platform !== 'win32' || !fs.existsSync(core)) {
+    t.skip('Windows native binary not built');
+    return;
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptorium-resampler-'));
+  const writeSineWav = (file, sr, ch, seconds, freq) => {
+    const frames = sr * seconds;
+    const dataBytes = frames * ch * 2;
+    const buf = Buffer.alloc(44 + dataBytes);
+    buf.write('RIFF', 0);
+    buf.writeUInt32LE(36 + dataBytes, 4);
+    buf.write('WAVE', 8);
+    buf.write('fmt ', 12);
+    buf.writeUInt32LE(16, 16);
+    buf.writeUInt16LE(1, 20);
+    buf.writeUInt16LE(ch, 22);
+    buf.writeUInt32LE(sr, 24);
+    buf.writeUInt32LE(sr * ch * 2, 28);
+    buf.writeUInt16LE(ch * 2, 32);
+    buf.writeUInt16LE(16, 34);
+    buf.write('data', 36);
+    buf.writeUInt32LE(dataBytes, 40);
+    for (let i = 0; i < frames; i++) {
+      const v = Math.round(0.5 * 32767 * Math.sin((2 * Math.PI * freq * i) / sr));
+      for (let c = 0; c < ch; c++) buf.writeInt16LE(v, 44 + (i * ch + c) * 2);
+    }
+    fs.writeFileSync(file, buf);
+  };
+  const decodeAndMeasure = (sr, ch, sec, freq) => {
+    const f = path.join(dir, `in-${sr}-${ch}-${freq}.wav`);
+    writeSineWav(f, sr, ch, sec, freq);
+    const t0 = Date.now();
+    const r = childProcess.spawnSync(core, ['decode', f], { maxBuffer: 64 * 1024 * 1024, windowsHide: true });
+    const ms = Date.now() - t0;
+    assert.equal(r.status, 0, r.stderr.toString('utf8'));
+    const meta = JSON.parse(r.stderr.toString('utf8').trim());
+    assert.equal(meta.sourceRate, sr);
+    assert.equal(meta.channels, ch);
+    const samples = new Float32Array(r.stdout.buffer, r.stdout.byteOffset, r.stdout.byteLength / 4);
+    let sumSq = 0;
+    const margin = 1600;
+    for (let i = margin; i < samples.length - margin; i++) sumSq += samples[i] * samples[i];
+    const rms = Math.sqrt(sumSq / (samples.length - margin * 2));
+    return { samples, rms, ms };
+  };
+  try {
+    // 1. 48 kHz stereo -> 16 kHz mono (exact integer step=3, 30 s benchmark + passband 1 kHz)
+    const r48 = decodeAndMeasure(48000, 2, 30, 1000);
+    assert.equal(r48.samples.length, 30 * 16000 + 8);
+    assert.ok(Math.abs(r48.rms - 0.5 / Math.SQRT2) < 0.002, `48k RMS ${r48.rms}`);
+    assert.ok(r48.ms < 5000, `30 s 48kHz decode+resample took ${r48.ms} ms`);
+
+    // 2. 44.1 kHz stereo -> 16 kHz mono (fractional step=2.75625 via LUT interpolation)
+    const r44 = decodeAndMeasure(44100, 2, 10, 1000);
+    assert.equal(r44.samples.length, 10 * 16000 + 9);
+    assert.ok(Math.abs(r44.rms - 0.5 / Math.SQRT2) < 0.002, `44.1k RMS ${r44.rms}`);
+
+    // 3. 16 kHz mono passthrough (step=1.0, exact sample count)
+    const r16 = decodeAndMeasure(16000, 1, 2, 1000);
+    assert.equal(r16.samples.length, 2 * 16000);
+    assert.ok(Math.abs(r16.rms - 0.5 / Math.SQRT2) < 0.001, `16k RMS ${r16.rms}`);
+
+    // 4. 44.1 kHz 12 kHz stopband -> strongly attenuated below 16 kHz Nyquist (8 kHz)
+    const alias = decodeAndMeasure(44100, 1, 3, 12000);
+    assert.ok(alias.rms < 0.002, `expected 12 kHz attenuation, got RMS ${alias.rms}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

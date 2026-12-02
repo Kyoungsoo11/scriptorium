@@ -30,7 +30,9 @@ const DEFAULT_VAD_THRESHOLD = 0.15;
  */
 class SpeechDetector {
   constructor(env, { threshold } = {}) {
-    threshold = threshold || Number(process.env.SCRIPTORIUM_VAD_THRESHOLD) || DEFAULT_VAD_THRESHOLD;
+    const rawEnv = process.env.SCRIPTORIUM_VAD_THRESHOLD;
+    const envThreshold = rawEnv !== undefined && rawEnv !== '' ? Number(rawEnv) : undefined;
+    threshold = threshold ?? (Number.isFinite(envThreshold) ? envThreshold : DEFAULT_VAD_THRESHOLD);
     const { Vad } = sherpaModule();
     this.windowSize = 512;
     this.vad = new Vad(
@@ -287,7 +289,7 @@ function isSparse(s) {
  * no returned segment (by token times) are packed into a new chunk for a retry with language
  * detection. Returns null when everything is covered.
  */
-function uncoveredChunk(chunk, reply) {
+function uncoveredChunks(chunk, reply) {
   const texts = (reply.segments || []).filter(s => (s.text || '').trim());
   const covered = texts
     .map(tightSpan)
@@ -320,20 +322,21 @@ function uncoveredChunk(chunk, reply) {
     }
   }
   missing.sort((x, y) => x.from - y.from);
-  if (!missing.length) return null;
-  const parts = [];
-  const pieces = [];
-  let length = 0;
+  if (!missing.length) return [];
+  const packer = new ChunkPacker();
+  const chunks = [];
   for (const { p, from, to } of missing) {
-    if (pieces.length) {
-      parts.push(new Float32Array(GAP));
-      length += GAP;
+    for (const c of packer.add({ start: p.origStart + (from - p.chunkStart), samples: chunk.audio.subarray(from, to) })) {
+      chunks.push({ ...c, retry: true });
     }
-    pieces.push({ chunkStart: length, origStart: p.origStart + (from - p.chunkStart), length: to - from });
-    parts.push(chunk.audio.subarray(from, to));
-    length += to - from;
   }
-  return { audio: concat(parts), pieces, retry: true };
+  const last = packer.take();
+  if (last) chunks.push({ ...last, retry: true });
+  return chunks;
+}
+
+function uncoveredChunk(chunk, reply) {
+  return uncoveredChunks(chunk, reply)[0] || null;
 }
 
 /** Retry segments that repeat text already transcribed around the same time. */
@@ -447,6 +450,7 @@ module.exports = {
   mapSegments,
   quietShare,
   uncoveredChunk,
+  uncoveredChunks,
   isDuplicate,
   isSparse,
   isHallucination,
