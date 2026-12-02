@@ -19,11 +19,13 @@ call "%VS%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 set "PATH=%VS%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin;%VS%\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja;%PATH%"
 set EXTRA=-DGGML_VULKAN=OFF
 if "%MODE%"=="vulkan" set EXTRA=-DGGML_VULKAN=ON
+node "%ROOT%\scripts\patch-whisper.js" || exit /b 1
 rem GGML_NATIVE=OFF + GGML_CPU_ALL_VARIANTS: one build that picks AVX2/AVX-512 at run time,
 rem so the binaries work on other people's CPUs too (needs GGML_BACKEND_DL).
+rem GGML_OPENMP=OFF: use ggml's own lightweight threadpool instead of MSVC vcomp140 OpenMP spin-wait.
 cmake -S "%ROOT%\vendor\whisper.cpp" -B "%ROOT%\build\whisper-%MODE%" -G Ninja ^
   -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_NATIVE=OFF ^
-  -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON %EXTRA% ^
-  -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=OFF -DWHISPER_SDL2=OFF || exit /b 1
+  -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_OPENMP=OFF %EXTRA% ^
+  -DWHISPER_BUILD_EXAMPLES=OFF -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=OFF -DWHISPER_SDL2=OFF || exit /b 1
 cmake --build "%ROOT%\build\whisper-%MODE%" --config Release -j || exit /b 1
 echo BUILD OK
