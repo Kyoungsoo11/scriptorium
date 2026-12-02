@@ -46,6 +46,7 @@ WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
 ShowLanguageDialog=no
+ChangesEnvironment=yes
 
 [Languages]
 #if FileExists(AddBackslash(CompilerPath) + "Languages\Korean.isl")
@@ -57,6 +58,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "바탕화면에 바로가기 만들기"; Flags: unchecked
 Name: "autostart"; Description: "Windows 시작 시 트레이에서 실행"; Flags: unchecked
+Name: "addtopath"; Description: "명령 프롬프트·PowerShell에서 바로 scriptorium 쓰기 (사용자 PATH에 추가)"; Flags: unchecked
 Name: "claude"; Description: "Claude Desktop에 연결 (채팅에서 ""이 강의 녹음해 줘""처럼 요청)"
 
 [Files]
@@ -169,14 +171,99 @@ begin
   QuitTrayApp(ExpandConstant('{app}'));
 end;
 
+function NormalizePathEntry(Entry: String): String;
+begin
+  Result := Lowercase(Trim(Entry));
+  while (Length(Result) > 3) and (Result[Length(Result)] = '\') do
+    Delete(Result, Length(Result), 1);
+end;
+
+procedure AddToUserPath(Dir: String);
+var
+  Paths, NormDir, Part, Remaining: String;
+  P: Integer;
+begin
+  NormDir := NormalizePathEntry(Dir);
+  if not RegQueryStringValue(HKCU, 'Environment', 'Path', Paths) then
+    Paths := '';
+  Remaining := Paths;
+  while Remaining <> '' do
+  begin
+    P := Pos(';', Remaining);
+    if P > 0 then
+    begin
+      Part := Copy(Remaining, 1, P - 1);
+      Delete(Remaining, 1, P);
+    end
+    else
+    begin
+      Part := Remaining;
+      Remaining := '';
+    end;
+    if NormalizePathEntry(Part) = NormDir then Exit;
+  end;
+  if (Paths <> '') and (Paths[Length(Paths)] <> ';') then
+    Paths := Paths + ';';
+  Paths := Paths + Dir;
+  RegWriteExpandStringValue(HKCU, 'Environment', 'Path', Paths);
+end;
+
+procedure RemoveFromUserPath(Dir: String);
+var
+  Paths, NormDir, Part, Remaining, Updated: String;
+  P: Integer;
+  Changed: Boolean;
+begin
+  if not RegQueryStringValue(HKCU, 'Environment', 'Path', Paths) then Exit;
+  NormDir := NormalizePathEntry(Dir);
+  Remaining := Paths;
+  Updated := '';
+  Changed := False;
+  while Remaining <> '' do
+  begin
+    P := Pos(';', Remaining);
+    if P > 0 then
+    begin
+      Part := Copy(Remaining, 1, P - 1);
+      Delete(Remaining, 1, P);
+    end
+    else
+    begin
+      Part := Remaining;
+      Remaining := '';
+    end;
+    if NormalizePathEntry(Part) = NormDir then
+    begin
+      Changed := True;
+      Continue;
+    end;
+    if Part <> '' then
+    begin
+      if Updated <> '' then Updated := Updated + ';';
+      Updated := Updated + Part;
+    end;
+  end;
+  if Changed then
+    RegWriteExpandStringValue(HKCU, 'Environment', 'Path', Updated);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') then
+    AddToUserPath(ExpandConstant('{app}'));
+end;
+
 { The menu item may have enabled start-up without the installer task: remove that value too,
-  but only when it starts this copy. }
+  but only when it starts this copy. Also remove the install folder from user PATH if added. }
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Value: String;
 begin
   if CurUninstallStep = usUninstall then
+  begin
     if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Scriptorium', Value) then
       if (Pos(LongLower(ExpandConstant('{app}')), Lowercase(Value)) > 0) or (Pos(Lowercase(ExpandConstant('{app}')), Lowercase(Value)) > 0) then
         RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Scriptorium');
+    RemoveFromUserPath(ExpandConstant('{app}'));
+  end;
 end;

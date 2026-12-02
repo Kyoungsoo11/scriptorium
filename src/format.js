@@ -79,15 +79,23 @@ function render(segments, fmt, { speakerNames = {}, title = 'Transcript' } = {})
     case 'md': {
       // Consecutive segments from one speaker become one paragraph.
       const lines = [`# ${title}`, ''];
-      let prev;
+      let prev = null;
+      let buf = [];
+      const flush = () => {
+        if (!buf.length) return;
+        lines.push(buf.join(' '), '');
+        buf = [];
+      };
       for (const s of segments) {
         const who = label(s, speakerNames);
-        if (who !== prev || !who) {
+        if (!who || who !== prev) {
+          flush();
           lines.push(who ? `**${who}** (${shortClock(s.start)})` : `(${shortClock(s.start)})`);
         }
-        lines.push(`${s.text}`, '');
+        buf.push(s.text.trim());
         prev = who;
       }
+      flush();
       return `${lines.join('\n').trimEnd()}\n`;
     }
     case 'timed': {

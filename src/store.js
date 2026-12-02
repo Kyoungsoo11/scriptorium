@@ -12,6 +12,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
+const { fromAltEntries } = require('./format');
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS folders (
@@ -44,10 +45,41 @@ CREATE TABLE IF NOT EXISTS note_components (
 );
 CREATE INDEX IF NOT EXISTS idx_notes_folder ON lecture_notes(folder_id);
 CREATE INDEX IF NOT EXISTS idx_components_note ON note_components(note_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS note_search_fts USING fts5(
+  note_id UNINDEXED,
+  title,
+  transcript_text,
+  tokenize = 'trigram'
+);
 `;
 
 const now = () => new Date().toISOString();
 const newId = () => crypto.randomUUID();
+
+/** Extracts plain spoken text from a transcript component's Alt JSON content_text. */
+function extractTranscriptText(contentText) {
+  if (!contentText) return '';
+  try {
+    const parsed = JSON.parse(contentText);
+    if (Array.isArray(parsed)) {
+      return fromAltEntries(parsed)
+        .map(s => [s.text, s.translatedText].filter(Boolean).join(' ').trim())
+        .filter(Boolean)
+        .join('\n');
+    }
+  } catch {
+    // non-JSON fallback
+  }
+  return String(contentText);
+}
+
+function escapeLike(s) {
+  return s.replace(/[\\%_]/g, '\\$&');
+}
+
+function quoteFts(token) {
+  return `"${token.replace(/"/g, '""')}"`;
+}
 
 class Store {
   constructor(dbPath) {
@@ -55,10 +87,56 @@ class Store {
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
     this.db.exec(SCHEMA);
+    this.backfillSearchIndex();
   }
 
   close() {
     this.db.close();
+  }
+
+  /** Populates note_search_fts for databases created before FTS5 was introduced. */
+  backfillSearchIndex() {
+    const missing = this.db
+      .prepare(
+        `SELECT n.id, n.title,
+           (SELECT c.content_text FROM note_components c
+            WHERE c.note_id = n.id AND c.component_type = 'transcript'
+            ORDER BY c.created_at LIMIT 1) AS content_text
+         FROM lecture_notes n
+         WHERE NOT EXISTS (SELECT 1 FROM note_search_fts f WHERE f.note_id = n.id)`,
+      )
+      .all();
+    if (!missing.length) return;
+    const insert = this.db.prepare('INSERT INTO note_search_fts (note_id, title, transcript_text) VALUES (?, ?, ?)');
+    this.db.exec('BEGIN');
+    try {
+      for (const r of missing) insert.run(r.id, r.title, extractTranscriptText(r.content_text));
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  /** Keeps note_search_fts in sync for one note (plain transcript text only, no JSON keys). */
+  syncSearchIndex(noteId, title = undefined, contentText = undefined) {
+    const t =
+      title !== undefined
+        ? title
+        : this.db.prepare('SELECT title FROM lecture_notes WHERE id = ?').get(noteId)?.title;
+    if (t === undefined) return;
+    const raw =
+      contentText !== undefined
+        ? contentText
+        : this.db
+            .prepare(
+              "SELECT content_text FROM note_components WHERE note_id = ? AND component_type = 'transcript' ORDER BY created_at LIMIT 1",
+            )
+            .get(noteId)?.content_text ?? null;
+    this.db.prepare('DELETE FROM note_search_fts WHERE note_id = ?').run(noteId);
+    this.db
+      .prepare('INSERT INTO note_search_fts (note_id, title, transcript_text) VALUES (?, ?, ?)')
+      .run(noteId, t, extractTranscriptText(raw));
   }
 
   // ---- notes ---------------------------------------------------------------
@@ -82,6 +160,7 @@ class Store {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(...Object.values(row));
+    this.syncSearchIndex(row.id, row.title, null);
     return noteRow(row);
   }
 
@@ -92,17 +171,30 @@ class Store {
   }
 
   listNotes({ search, limit = 50 } = {}) {
-    const where = [];
-    const args = [];
-    if (search) {
-      // Title or transcript text, like Alt's lectureNotes:search.
-      where.push(
-        `(n.title LIKE ? OR EXISTS (SELECT 1 FROM note_components c
-           WHERE c.note_id = n.id AND c.component_type = 'transcript' AND c.content_text LIKE ?))`,
-      );
-      args.push(`%${search}%`, `%${search}%`);
+    const q = typeof search === 'string' ? search.trim() : '';
+    if (!q) {
+      return this.db
+        .prepare('SELECT n.* FROM lecture_notes n ORDER BY n.lecture_date DESC LIMIT ?')
+        .all(limit)
+        .map(noteRow);
     }
-    const sql = `SELECT n.* FROM lecture_notes n ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+    const tokens = q.split(/\s+/).filter(Boolean);
+    const ftsTokens = tokens.filter(t => Array.from(t).length >= 3);
+    const shortTokens = tokens.filter(t => Array.from(t).length < 3);
+    const conds = [];
+    const args = [];
+    if (ftsTokens.length) {
+      conds.push('f.note_search_fts MATCH ?');
+      args.push(ftsTokens.map(quoteFts).join(' '));
+    }
+    for (const tok of shortTokens) {
+      const pat = `%${escapeLike(tok)}%`;
+      conds.push("(f.title LIKE ? ESCAPE '\\' OR f.transcript_text LIKE ? ESCAPE '\\')");
+      args.push(pat, pat);
+    }
+    const sql = `SELECT n.* FROM lecture_notes n
+                 JOIN note_search_fts f ON f.note_id = n.id
+                 WHERE ${conds.join(' AND ')}
                  ORDER BY n.lecture_date DESC LIMIT ?`;
     return this.db.prepare(sql).all(...args, limit).map(noteRow);
   }
@@ -116,6 +208,7 @@ class Store {
     this.db
       .prepare(`UPDATE lecture_notes SET ${sets}, updated_at = ? WHERE id = ?`)
       .run(...keys.map(k => changes[k]), now(), id);
+    if (keys.includes('title')) this.syncSearchIndex(id, changes.title);
     return this.getNote(id);
   }
 
@@ -125,6 +218,7 @@ class Store {
     const files = this.getComponents(id)
       .map(c => c.file_path)
       .filter(Boolean);
+    this.db.prepare('DELETE FROM note_search_fts WHERE note_id = ?').run(id);
     this.db.prepare('DELETE FROM lecture_notes WHERE id = ?').run(id);
     return files;
   }
@@ -150,6 +244,7 @@ class Store {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(...Object.values(row));
+    if (type === 'transcript') this.syncSearchIndex(noteId, undefined, contentText);
     return this.decode(row);
   }
 
@@ -168,6 +263,10 @@ class Store {
     this.db
       .prepare(`UPDATE note_components SET ${sets.join(', ')}, updated_at = ? WHERE id = ?`)
       .run(...args, now(), id);
+    if (contentText !== undefined) {
+      const comp = this.db.prepare('SELECT note_id, component_type FROM note_components WHERE id = ?').get(id);
+      if (comp && comp.component_type === 'transcript') this.syncSearchIndex(comp.note_id, undefined, contentText);
+    }
   }
 
   getComponents(noteId) {

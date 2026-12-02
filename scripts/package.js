@@ -19,6 +19,13 @@ const { spawnSync } = require('node:child_process');
 
 const ROOT = path.resolve(__dirname, '..');
 const pkg = require(path.join(ROOT, 'package.json'));
+const { syncVersions } = require('./sync-version');
+const verCheck = syncVersions({ root: ROOT, check: true });
+if (verCheck.changed.length) {
+  console.error(`Version mismatch (expected ${verCheck.version} from package.json): ${verCheck.changed.join(', ')}`);
+  console.error('Run "npm run version:sync" and rebuild native binaries before packaging.');
+  process.exit(1);
+}
 const args = process.argv.slice(2);
 const opt = (name, def) => {
   const i = args.indexOf(name);
@@ -82,7 +89,20 @@ for (const f of fs.readdirSync(nativeSrc)) {
 // onnxruntime both need it; ONNX Runtime also needs the newer vcruntime140_threads.dll.
 // Each copy sits next to the DLLs that load it (Windows searches the loading module's folder
 // for a native addon, and the exe's folder for scriptorium-core).
-const redistRoot = 'C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Redist\\MSVC';
+function findVsPath() {
+  const vswhere = path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft Visual Studio', 'Installer', 'vswhere.exe');
+  if (fs.existsSync(vswhere)) {
+    const r = spawnSync(
+      vswhere,
+      ['-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'],
+      { encoding: 'utf8', windowsHide: true },
+    );
+    const p = (r.stdout || '').trim();
+    if (r.status === 0 && p && fs.existsSync(p)) return p;
+  }
+  return 'C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools';
+}
+const redistRoot = path.join(findVsPath(), 'VC', 'Redist', 'MSVC');
 const redistVersion = fs
   .readdirSync(need(redistRoot))
   .filter(v => /^\d+\.\d+\.\d+$/.test(v) && fs.existsSync(path.join(redistRoot, v, 'x64', 'Microsoft.VC143.CRT')))

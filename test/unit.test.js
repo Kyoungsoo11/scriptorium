@@ -300,3 +300,102 @@ test('record: --app is a record option', () => {
   assert.equal(r.status, 2);
   assert.match(r.stderr, /cannot go with --no-system/);
 });
+
+test('render md merges consecutive segments from the same speaker into one paragraph', () => {
+  const segs = [
+    { start: 0, end: 2000, speaker: 'SPEAKER_00', text: '첫 번째 문장.' },
+    { start: 2100, end: 4000, speaker: 'SPEAKER_00', text: '두 번째 문장.' },
+    { start: 5000, end: 7000, speaker: 'SPEAKER_01', text: '응답입니다.' },
+    { start: 8000, end: 9000, text: '화자 없음 1' },
+    { start: 9500, end: 10500, text: '화자 없음 2' },
+  ];
+  const md = render(segs, 'md', { title: '회의', speakerNames: { SPEAKER_00: '김교수' } });
+  assert.equal(
+    md,
+    '# 회의\n\n**김교수** (00:00)\n첫 번째 문장. 두 번째 문장.\n\n**SPEAKER_01** (00:05)\n응답입니다.\n\n(00:08)\n화자 없음 1\n\n(00:09)\n화자 없음 2\n',
+  );
+});
+
+test('Store FTS5 search ignores JSON keys, handles short/wildcard/special queries, and backfills legacy DBs', () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptorium-fts5-'));
+  const dbPath = path.join(dir, 'scriptorium.db');
+  try {
+    // 1. Simulate a pre-FTS5 legacy database without note_search_fts
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE lecture_notes (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, folder_id TEXT,
+        lecture_date TEXT NOT NULL, type TEXT NOT NULL, status TEXT NOT NULL,
+        source_path TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE note_components (
+        id TEXT PRIMARY KEY, note_id TEXT NOT NULL, component_type TEXT NOT NULL,
+        title TEXT NOT NULL, content_text TEXT, metadata TEXT, file_path TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+    `);
+    const t = new Date().toISOString();
+    raw
+      .prepare('INSERT INTO lecture_notes VALUES (?, ?, NULL, ?, ?, ?, NULL, ?, ?)')
+      .run('legacy-1', '운영체제 7주차', t, 'file', 'completed', t, t);
+    raw
+      .prepare('INSERT INTO note_components VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)')
+      .run(
+        'comp-1',
+        'legacy-1',
+        'transcript',
+        'Transcript',
+        JSON.stringify(
+          toAltEntries([
+            { start: 0, end: 2000, speaker: 'SPEAKER_00', text: '페이지 교체와 LRU 알고리즘을 50% 진행했습니다.' },
+          ]),
+        ),
+        '{}',
+        t,
+        t,
+      );
+    raw.close();
+
+    // 2. Opening with Store auto-backfills FTS5
+    const store = new Store(dbPath);
+    const n2 = store.createNote({ title: 'C++ 동시성', type: 'recording' });
+    store.addComponent({
+      noteId: n2.id,
+      type: 'transcript',
+      title: 'Transcript',
+      contentText: JSON.stringify(toAltEntries([{ start: 0, end: 1000, speaker: 'SPEAKER_01', text: '500ms 대기 및 foo_bar 처리' }])),
+    });
+
+    // Must NOT match JSON structural keys or speaker ids that aren't in spoken text/title
+    for (const key of ['speaker', 'segments', 'start', 'SPEAKER_00', 'SPEAKER_01']) {
+      assert.equal(store.listNotes({ search: key }).length, 0, `must not match JSON key "${key}"`);
+    }
+
+    // 3+ char trigram match (Korean + English case-insensitive + multi-token across title/body)
+    assert.deepEqual(store.listNotes({ search: '알고리즘' }).map(n => n.id), ['legacy-1']);
+    assert.deepEqual(store.listNotes({ search: 'lru' }).map(n => n.id), ['legacy-1']);
+    assert.deepEqual(store.listNotes({ search: '운영체제 LRU' }).map(n => n.id), ['legacy-1']);
+
+    // Short (<3 char) and LIKE wildcard escaping (% and _ must match literally)
+    assert.deepEqual(store.listNotes({ search: '50%' }).map(n => n.id), ['legacy-1']);
+    assert.deepEqual(store.listNotes({ search: '%' }).map(n => n.id), ['legacy-1']);
+    assert.deepEqual(store.listNotes({ search: 'foo_bar' }).map(n => n.id), [n2.id]);
+    assert.deepEqual(store.listNotes({ search: '_' }).map(n => n.id), [n2.id]);
+
+    // Special FTS syntax characters must not throw
+    assert.deepEqual(store.listNotes({ search: 'C++' }).map(n => n.id), [n2.id]);
+    assert.doesNotThrow(() => store.listNotes({ search: '"AND" OR NOT (a:b)*' }));
+
+    // Title updates and deletes stay in sync
+    store.updateNote('legacy-1', { title: '분산시스템' });
+    assert.deepEqual(store.listNotes({ search: '운영체제' }).map(n => n.id), []);
+    assert.deepEqual(store.listNotes({ search: '분산시스템' }).map(n => n.id), ['legacy-1']);
+
+    store.deleteNote('legacy-1');
+    assert.deepEqual(store.listNotes({ search: '알고리즘' }).map(n => n.id), []);
+    store.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -15,6 +15,9 @@
     "test": "node --test test/*.test.js",
     "build:whisper": "scripts\\build-whisper.cmd cpu",
     "build:core": "scripts\\build-core.cmd cpu",
+    "build:app": "scripts\\build-app.cmd",
+    "version:sync": "node scripts/sync-version.js",
+    "version:check": "node scripts/sync-version.js --check",
     "package": "node scripts/package.js"
   },
   "dependencies": {
