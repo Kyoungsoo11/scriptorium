@@ -93,12 +93,47 @@ test('assignSpeakers uses overlap, then nearest turn, and renumbers by appearanc
   assert.deepEqual(assignSpeakers(segs, turns).map(s => s.speaker), ['SPEAKER_00', 'SPEAKER_01', 'SPEAKER_01']);
 });
 
-test('FloatStream carries partial samples across chunks', () => {
+test('FloatStream carries partial samples across chunks and avoids copying aligned chunks', () => {
   const f = new FloatStream();
   const bytes = Buffer.from(new Float32Array([1, 2, 3]).buffer);
   assert.equal(f.push(bytes.subarray(0, 2)), null);
   assert.deepEqual([...f.push(bytes.subarray(2, 9))], [1, 2]);
   assert.deepEqual([...f.push(bytes.subarray(9))], [3]);
+  assert.equal(f.push(Buffer.alloc(0)), null);
+  // Aligned full chunk returns a direct Float32Array view over the same underlying buffer
+  const aligned = Buffer.alloc(16);
+  new Float32Array(aligned.buffer, aligned.byteOffset, 4).set([0.25, -0.5, 0.75, 1]);
+  const view = f.push(aligned);
+  assert.equal(view.buffer, aligned.buffer);
+  assert.deepEqual([...view], [0.25, -0.5, 0.75, 1]);
+  // Aligned chunk with trailing partial bytes + unaligned byteOffset chunk
+  const padded = Buffer.alloc(16);
+  padded.writeFloatLE(4, 0);
+  padded.writeFloatLE(5, 4);
+  padded.writeFloatLE(6, 8);
+  assert.deepEqual([...f.push(padded.subarray(0, 10))], [4, 5]);
+  assert.deepEqual([...f.push(padded.subarray(10, 12))], [6]);
+  const unaligned = Buffer.alloc(12);
+  unaligned.writeFloatLE(7, 1);
+  unaligned.writeFloatLE(8, 5);
+  assert.deepEqual([...f.push(unaligned.subarray(1, 9))], [7, 8]);
+});
+
+test('floatToInt16 and concat round-trip Int16Array chunks and clamp out-of-range samples', () => {
+  const { floatToInt16, concat } = require('../src/speech');
+  const a = floatToInt16(new Float32Array([0, 0.5, -0.5, 1, -1, 2.5, -3.0]));
+  assert.ok(a instanceof Int16Array);
+  assert.equal(a[5], 32767);
+  assert.equal(a[6], -32768);
+  assert.equal(floatToInt16(new Float32Array(0)).length, 0);
+  const out = concat([a, new Float32Array([0.25])]);
+  assert.equal(out.length, 8);
+  assert.ok(Math.abs(out[0]) < 1e-4);
+  assert.ok(Math.abs(out[1] - 0.5) < 1e-3);
+  assert.ok(Math.abs(out[2] + 0.5) < 1e-3);
+  assert.ok(Math.abs(out[3] - 1) < 1e-3);
+  assert.ok(Math.abs(out[4] + 1) < 1e-3);
+  assert.equal(out[7], 0.25);
 });
 
 test('stock hallucinations are dropped, real speech kept', () => {

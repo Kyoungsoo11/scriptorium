@@ -42,6 +42,7 @@ async function cmdTranscribe(env, opts, files) {
   const interruptErr = () => Object.assign(new Error('interrupted'), { name: 'AbortError', exitCode: 130 });
   const onSignal = () => {
     if (interrupted) {
+      try { currentRun?.save(false, { syncSearch: true }); } catch {}
       activity.close();
       if (current) writeFinished(env, { kind: 'transcribe', ...current, ok: false, noteId: currentRun?.note?.id ?? null, error: 'interrupted' });
       process.exit(130);
@@ -57,7 +58,23 @@ async function cmdTranscribe(env, opts, files) {
       if (interrupted) throw interruptErr();
       current = { id: `${process.pid}-${index}`, title };
       if (txt) { fs.mkdirSync(path.dirname(txt), { recursive: true }); fs.writeFileSync(txt, ''); }
-      const run = new TranscriptionRun({ env, store, note: { title, type: 'file', sourcePath: abs }, options, log, onEvent: stream || undefined, textPath: txt });
+      const loadAudio = async () => {
+        let out = new Float32Array(run.fedSamples), off = 0;
+        await native.decodeFile(env, abs, {
+          signal: ac.signal,
+          onChunk: chunk => {
+            if (off + chunk.length > out.length) {
+              const next = new Float32Array(Math.max(off + chunk.length, out.length * 2));
+              next.set(out.subarray(0, off));
+              out = next;
+            }
+            out.set(chunk, off);
+            off += chunk.length;
+          },
+        });
+        return off === out.length ? out : out.subarray(0, off);
+      };
+      const run = new TranscriptionRun({ env, store, note: { title, type: 'file', sourcePath: abs }, options, log, onEvent: stream || undefined, textPath: txt, loadAudio });
       currentRun = run; ac = new AbortController();
       const started = Date.now();
       let total = null;
