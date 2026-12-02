@@ -5,10 +5,12 @@
 //   scriptorium-core documents-dir                 user's Documents folder path (UTF-8)
 //   scriptorium-core decode <file>                 any audio/video file -> 16 kHz mono f32le on stdout
 //                                         (Media Foundation; first stderr line: {"duration":s})
-//   scriptorium-core apps                          JSON list of programs with an audio session
-//   scriptorium-core capture [--mic <id|default|none>] [--no-system | --app <name.exe|pid>]
+//   scriptorium-core apps                          JSON list of programs with an audio session (per output device)
+//   scriptorium-core capture [--mic <id|default|none>] [--output-device <id|default>] [--no-system | --app <name.exe|pid>]
 //                                         microphone + system audio (WASAPI loopback), mixed,
 //                                         16 kHz mono f32le on stdout until stdin closes or "stop".
+//                                         --output-device selects which playback device loopback captures
+//                                         (and prefers an app instance on that device when paired with --app).
 //                                         --app takes only that program's sound (process loopback,
 //                                         its whole process tree) instead of everything played.
 //   scriptorium-core whisper --model <file> [--lang ko] [--threads n] [--beam n] [--prompt text]
@@ -472,6 +474,7 @@ struct Program {
     std::wstring exe;
     bool playing = false;
     std::string title;  // a visible window's title, when it has one
+    std::map<std::string, bool> devices;  // output device id -> active/playing on that device
 };
 
 // Programs with an audio session on any output device, one per process tree.
@@ -491,6 +494,7 @@ static std::vector<Program> listPrograms(const std::map<DWORD, Proc> &t) {
             FAILED(d->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, (void **)&mgr)) ||
             FAILED(mgr->GetSessionEnumerator(&sessions)))
             continue;
+        std::string devId = deviceId(d);
         int ns = 0;
         sessions->GetCount(&ns);
         for (int k = 0; k < ns; k++) {
@@ -505,10 +509,12 @@ static std::vector<Program> listPrograms(const std::map<DWORD, Proc> &t) {
             if (t.find(pid) == t.end()) continue;  // the process is gone; its session lingers for a while
             if (lower(t.at(pid).exe) == L"audiodg.exe") continue;  // Windows' own audio engine
             DWORD root = rootOf(t, pid);
+            bool active = st == AudioSessionStateActive;
             Program &p = byRoot[root];
             p.pid = root;
             p.exe = t.at(root).exe;
-            p.playing = p.playing || st == AudioSessionStateActive;
+            p.playing = p.playing || active;
+            if (!devId.empty()) p.devices[devId] = p.devices[devId] || active;
         }
     }
     if (byRoot.empty()) return {};
@@ -541,9 +547,19 @@ static int cmdApps() {
     std::string out = "[";
     bool first = true;
     for (const Program &p : listPrograms(t)) {
+        std::vector<std::pair<std::string, bool>> devs(p.devices.begin(), p.devices.end());
+        std::sort(devs.begin(), devs.end(), [](const auto &a, const auto &b) {
+            return a.second != b.second ? a.second > b.second : a.first < b.first;
+        });
+        std::string devsJson = "[";
+        for (size_t i = 0; i < devs.size(); i++) {
+            devsJson += std::string(i ? "," : "") + "{\"id\":" + jstr(devs[i].first) +
+                        ",\"playing\":" + (devs[i].second ? "true" : "false") + "}";
+        }
+        devsJson += "]";
         out += std::string(first ? "" : ",") + "{\"pid\":" + std::to_string(p.pid) + ",\"exe\":" + jstr(utf8(p.exe)) +
                ",\"name\":" + jstr(programName(p.pid, p.exe)) + ",\"title\":" + jstr(p.title) +
-               ",\"playing\":" + (p.playing ? "true" : "false") + "}";
+               ",\"playing\":" + (p.playing ? "true" : "false") + ",\"devices\":" + devsJson + "}";
         first = false;
     }
     printf("%s]\n", out.c_str());
@@ -551,8 +567,8 @@ static int cmdApps() {
 }
 
 // --app value -> the process tree to capture. A number is taken as that process; a name
-// ("chrome.exe" or "chrome") as the root of its tree, preferring one that is playing sound.
-static DWORD resolveApp(const std::wstring &arg, std::wstring &exe, std::string &err) {
+// ("chrome.exe" or "chrome") as the root of its tree, preferring one on preferredDeviceId and playing sound.
+static DWORD resolveApp(const std::wstring &arg, const std::string &preferredDeviceId, std::wstring &exe, std::string &err) {
     auto t = processTable();
     bool digits = !arg.empty() && arg.find_first_not_of(L"0123456789") == std::wstring::npos;
     if (digits) {
@@ -577,8 +593,14 @@ static DWORD resolveApp(const std::wstring &arg, std::wstring &exe, std::string 
     DWORD best = roots[0];
     int bestScore = 0;
     for (const Program &p : listPrograms(t)) {
-        int score = p.playing ? 2 : 1;
-        if (std::find(roots.begin(), roots.end(), p.pid) != roots.end() && score > bestScore) {
+        if (std::find(roots.begin(), roots.end(), p.pid) == roots.end()) continue;
+        int score = 0;
+        if (!preferredDeviceId.empty()) {
+            auto dit = p.devices.find(preferredDeviceId);
+            if (dit != p.devices.end()) score = dit->second ? 4 : 3;
+        }
+        if (score == 0) score = p.playing ? 2 : 1;
+        if (score > bestScore) {
             best = p.pid;
             bestScore = score;
         }
@@ -805,20 +827,57 @@ static inline float softLimit(float v) {
     return std::copysign(std::min(1.0f, y), v);
 }
 
-static int cmdCapture(const std::wstring &micArg, bool useSystem, const std::wstring &appArg) {
+static HRESULT getRenderDevice(IMMDeviceEnumerator *en, const std::wstring &outputArg, bool explicitDevice,
+                               Com<IMMDevice> &dev, std::string &err) {
+    HRESULT hr = explicitDevice ? en->GetDevice(outputArg.c_str(), &dev)
+                                : en->GetDefaultAudioEndpoint(eRender, eConsole, &dev);
+    if (FAILED(hr)) {
+        err = explicitDevice ? "output device not found" : "cannot capture system audio";
+        return hr;
+    }
+    Com<IMMEndpoint> ep;
+    EDataFlow flow = eRender;
+    if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&ep))) && SUCCEEDED(ep->GetDataFlow(&flow)) && flow != eRender) {
+        err = "output device is not a playback device";
+        return E_INVALIDARG;
+    }
+    DWORD state = 0;
+    if (explicitDevice && SUCCEEDED(dev->GetState(&state)) && state != DEVICE_STATE_ACTIVE) {
+        err = "output device is not active (" + deviceName(dev) + ")";
+        return AUDCLNT_E_DEVICE_INVALIDATED;
+    }
+    return S_OK;
+}
+
+static int cmdCapture(const std::wstring &micArg, bool useSystem, const std::wstring &outputArg, const std::wstring &appArg) {
     bool useMic = micArg != L"none";
     if (!useMic && !useSystem) return fail("nothing to capture: microphone and system audio are both off");
+    Com<IMMDeviceEnumerator> en;
+    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en));
+    if (FAILED(hr)) return fail("cannot open audio devices", hr);
+
+    bool explicitOutput = !outputArg.empty() && outputArg != L"default";
+    Com<IMMDevice> outputDev;
+    HRESULT outputHr = S_OK;
+    std::string outputDevId;
+    if (useSystem) {
+        std::string outErr;
+        outputHr = getRenderDevice(en, outputArg, explicitOutput, outputDev, outErr);
+        if (FAILED(outputHr)) {
+            if (explicitOutput) return fail(outErr, outputHr);
+        } else {
+            outputDevId = deviceId(outputDev);
+        }
+    }
+
     // --app: one program's sound takes the place of everything the computer plays.
     DWORD appPid = 0;
     std::wstring appExe;
     if (!appArg.empty()) {
         std::string err;
-        appPid = resolveApp(appArg, appExe, err);
+        appPid = resolveApp(appArg, outputDevId, appExe, err);
         if (!appPid) return fail(err);
     }
-    Com<IMMDeviceEnumerator> en;
-    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en));
-    if (FAILED(hr)) return fail("cannot open audio devices", hr);
 
     Source mic{"microphone", false}, sys{"system", true};
     std::string micName, sysName;
@@ -839,13 +898,14 @@ static int cmdCapture(const std::wstring &micArg, bool useSystem, const std::wst
         appJson = "{\"pid\":" + std::to_string(appPid) + ",\"exe\":" + jstr(utf8(appExe)) +
                   ",\"name\":" + jstr(programName(appPid, appExe)) + "}";
     } else if (useSystem) {
-        Com<IMMDevice> d;
-        hr = en->GetDefaultAudioEndpoint(eRender, eConsole, &d);
-        if (SUCCEEDED(hr)) {
-            sysName = deviceName(d);
-            hr = sys.open(d);
+        if (outputDev) {
+            sysName = deviceName(outputDev);
+            hr = sys.open(outputDev);
+        } else {
+            hr = outputHr;
         }
         if (FAILED(hr)) {
+            if (explicitOutput) return fail("cannot capture the output device " + sysName, hr);
             if (!useMic) return fail("cannot capture system audio", hr);
             logj("{\"warning\":\"system audio unavailable, recording the microphone only\"}");
             useSystem = false;
@@ -1084,9 +1144,12 @@ int wmain(int argc, wchar_t **argv) {
     if (cmd == L"decode") return argc < 3 ? fail("decode needs a file") : cmdDecode(argv[2]);
     if (cmd == L"apps") return cmdApps();
     if (cmd == L"capture") {
+        std::wstring output = opt(L"--output-device", L"");
         std::wstring app = opt(L"--app", L"");
+        if (!output.empty() && flag(L"--no-system"))
+            return fail("--output-device and --no-system cannot be used together");
         if (!app.empty() && flag(L"--no-system")) return fail("--app and --no-system cannot be used together");
-        return cmdCapture(opt(L"--mic", L"default"), !flag(L"--no-system"), app);
+        return cmdCapture(opt(L"--mic", L"default"), !flag(L"--no-system"), output, app);
     }
     if (cmd == L"whisper") {
         std::wstring model = opt(L"--model", L"");

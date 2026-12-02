@@ -174,7 +174,7 @@ const GLOBAL_VALUES = ['data-dir', 'models-dir', 'whisper-model', 'native', 'log
 const GLOBAL_BOOLEANS = ['quiet', 'help'];
 const TRANSCRIBE_VALUES = ['lang', 'prompt', 'backend', 'gpu', 'threads', 'beam', 'speakers', 'vad-threshold', 'title', 'format', 'out', 'output-dir'];
 const TRANSCRIBE_BOOLEANS = ['diarize', 'save', 'stream', 'text', 'overwrite'];
-const RECORD_VALUES = [...TRANSCRIBE_VALUES, 'duration', 'mic', 'app', 'audio-out'];
+const RECORD_VALUES = [...TRANSCRIBE_VALUES, 'duration', 'mic', 'output-device', 'app', 'audio-out'];
 const RECORD_BOOLEANS = [...TRANSCRIBE_BOOLEANS, 'system', 'audio', 'detach'];
 
 module.exports = {

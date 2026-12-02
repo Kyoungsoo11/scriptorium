@@ -281,24 +281,37 @@ test('keepTrayApp starts the app only while it is not running, and stops checkin
   }
 });
 
-test('record: --app needs system audio and a value', () => {
+test('record: --app and --output-device need system audio and a value', () => {
   const { checkSources } = require('../src/commands/record');
   assert.doesNotThrow(() => checkSources({ app: 'chrome.exe' }));
   assert.doesNotThrow(() => checkSources({ app: 'zoom', mic: 'none' }), 'one program, no microphone');
+  assert.doesNotThrow(() => checkSources({ 'output-device': '{0.0.0.00000000}.{test}' }));
+  assert.doesNotThrow(() => checkSources({ 'output-device': 'default', app: 'chrome.exe', mic: 'none' }));
   assert.doesNotThrow(() => checkSources({}));
   assert.throws(() => checkSources({ app: 'chrome.exe', system: false }), /cannot go with --no-system/);
   assert.throws(() => checkSources({ app: '  ' }), /needs a program name/);
+  assert.throws(() => checkSources({ 'output-device': '{dev}', system: false }), /cannot go with --no-system/);
+  assert.throws(() => checkSources({ 'output-device': '  ' }), /needs an output device id/);
   assert.throws(() => checkSources({ mic: 'none', system: false }), /Nothing to record/);
 });
 
-test('record: --app is a record option', () => {
+test('record: --app and --output-device are record options', () => {
+  const cli = path.join(__dirname, '..', 'bin', 'scriptorium.js');
   const r = require('node:child_process').spawnSync(
     process.execPath,
-    [path.join(__dirname, '..', 'bin', 'scriptorium.js'), 'record', '--app', 'x.exe', '--no-system'],
+    [cli, 'record', '--app', 'x.exe', '--no-system'],
     { encoding: 'utf8' },
   );
   assert.equal(r.status, 2);
   assert.match(r.stderr, /cannot go with --no-system/);
+
+  const r2 = require('node:child_process').spawnSync(
+    process.execPath,
+    [cli, 'record', '--output-device', '{dev}', '--no-system'],
+    { encoding: 'utf8' },
+  );
+  assert.equal(r2.status, 2);
+  assert.match(r2.stderr, /cannot go with --no-system/);
 });
 
 test('render md merges consecutive segments from the same speaker into one paragraph', () => {

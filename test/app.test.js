@@ -64,6 +64,7 @@ test('Scriptorium.exe --probe runs cleanly, accepts file drops, and reports them
     assert.equal(info.ok, true);
     assert.equal(info.cliFound, true);
     assert.equal(info.dropAccept, true);
+    assert.equal(info.hasOutputDevice, true);
     assert.equal(typeof info.darkMode, 'boolean');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

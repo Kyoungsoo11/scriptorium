@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { resolveEnv } = require('../src/env');
-const { Whisper, decodeFile } = require('../src/native');
+const { Capture, Whisper, decodeFile } = require('../src/native');
 const { TranscriptionRun } = require('../src/transcriber');
 
 function withFakeCoreSpawn(script, fn) {
@@ -140,6 +140,78 @@ test('scriptorium-core.exe handles decode errors and process-loopback capture cl
   } finally {
     dummy.kill();
   }
+
+  // apps JSON includes per-output-device session info (`devices: [{ id, playing }]`)
+  const devsRes = childProcess.spawnSync(core, ['devices'], { encoding: 'utf8', windowsHide: true });
+  assert.equal(devsRes.status, 0, devsRes.stderr);
+  const devices = JSON.parse(devsRes.stdout);
+  const appsRes = childProcess.spawnSync(core, ['apps'], { encoding: 'utf8', windowsHide: true });
+  assert.equal(appsRes.status, 0, appsRes.stderr);
+  const apps = JSON.parse(appsRes.stdout);
+  assert.ok(Array.isArray(apps));
+  for (const app of apps) {
+    assert.ok(Array.isArray(app.devices), 'each app must expose output devices');
+    for (const d of app.devices) {
+      assert.equal(typeof d.id, 'string');
+      assert.equal(typeof d.playing, 'boolean');
+    }
+  }
+
+  // --output-device validation & real playback device loopback
+  const badCombo = childProcess.spawnSync(core, ['capture', '--no-system', '--output-device', 'default'], {
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  assert.equal(badCombo.status, 1);
+  assert.match(badCombo.stderr, /cannot be used together/);
+
+  const missingOut = childProcess.spawnSync(core, ['capture', '--mic', 'none', '--output-device', '{0.0.0.00000000}.{00000000-0000-0000-0000-000000000000}'], {
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  assert.equal(missingOut.status, 1);
+  assert.match(missingOut.stderr, /output device not found/);
+
+  const inputDev = devices.find(d => d.input);
+  if (inputDev) {
+    const wrongFlow = childProcess.spawnSync(core, ['capture', '--mic', 'none', '--output-device', inputDev.id], {
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    assert.equal(wrongFlow.status, 1);
+    assert.match(wrongFlow.stderr, /not a playback device/);
+  }
+
+  const outputDev = devices.find(d => d.output && !d.default) || devices.find(d => d.output);
+  if (outputDev) {
+    const cap = childProcess.spawn(core, ['capture', '--mic', 'none', '--output-device', outputDev.id], { windowsHide: true });
+    let stderr = '';
+    let stoppedSent = false;
+    cap.stderr.setEncoding('utf8').on('data', chunk => {
+      stderr += chunk;
+      if (!stoppedSent && stderr.includes('"event":"started"')) {
+        stoppedSent = true;
+        cap.stdin.end('stop\n');
+      }
+    });
+    const code = await new Promise(resolve => cap.on('close', resolve));
+    assert.equal(code, 0, stderr);
+    const started = stderr
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map(l => JSON.parse(l))
+      .find(m => m.event === 'started');
+    assert.equal(started.system, outputDev.name);
+  }
+});
+
+test('Capture builds expected core args for outputDevice and app', () => {
+  const c1 = new Capture({ coreExe: 'core' }, { mic: 'default', system: true, outputDevice: '{dev-1}' });
+  assert.deepEqual(c1.args, ['capture', '--mic', 'default', '--output-device', '{dev-1}']);
+  const c2 = new Capture({ coreExe: 'core' }, { mic: 'none', system: true, outputDevice: '{dev-1}', app: 'chrome.exe' });
+  assert.deepEqual(c2.args, ['capture', '--mic', 'none', '--output-device', '{dev-1}', '--app', 'chrome.exe']);
+  const c3 = new Capture({ coreExe: 'core' }, { mic: 'default', system: false });
+  assert.deepEqual(c3.args, ['capture', '--mic', 'default', '--no-system']);
 });
 
 test('decodeFile cancels immediately on pre-aborted or mid-decode AbortSignal', async () => {

@@ -121,14 +121,25 @@ test('mcp server answers initialize, tools/list, errors and notifications', asyn
   await new Promise(r => p.on('close', r));
 });
 
-test('MCP: start_recording passes app, and the tool documents it', () => {
+test('MCP: start_recording passes outputDevice and app, and the tool documents them', () => {
   const { recordArgs } = require('../src/mcp');
   assert.deepEqual(recordArgs({ app: 'chrome.exe', mic: 'none' }), ['record', '--detach', '--mic', 'none', '--app', 'chrome.exe']);
+  assert.deepEqual(recordArgs({ outputDevice: '{dev-1}', mic: 'none' }), ['record', '--detach', '--mic', 'none', '--output-device', '{dev-1}']);
+  assert.deepEqual(recordArgs({ outputDevice: '{dev-1}', app: 'chrome.exe' }), [
+    'record',
+    '--detach',
+    '--output-device',
+    '{dev-1}',
+    '--app',
+    'chrome.exe',
+  ]);
+  assert.deepEqual(recordArgs({ outputDevice: '' }), ['record', '--detach'], 'an empty outputDevice means default');
   assert.deepEqual(recordArgs({ app: 1234 }), ['record', '--detach', '--app', '1234']);
   assert.deepEqual(recordArgs({ app: '' }), ['record', '--detach'], 'an empty app means all programs');
   assert.deepEqual(recordArgs({ systemAudio: false }), ['record', '--detach', '--no-system']);
   const props = TOOLS.find(t => t.name === 'scriptorium_start_recording').inputSchema.properties;
   assert.equal(props.app.type, 'string');
+  assert.equal(props.outputDevice.type, 'string');
 });
 
 test('MCP: envArgs and child CLI invocations propagate --data-dir, --models-dir, --whisper-model and --native', async () => {
