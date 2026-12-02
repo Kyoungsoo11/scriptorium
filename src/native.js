@@ -51,7 +51,8 @@ function listDevices(env) {
 }
 
 /**
- * Programs with an audio session, one per process tree: { pid, exe, name, title, playing }.
+ * Programs with an audio session, one per process tree:
+ * { pid, exe, name, title, playing, devices: [{ id, playing }] }.
  * Playing ones first. `pid` is the tree's root, the value `record --app` takes.
  */
 function listApps(env) {
@@ -124,17 +125,19 @@ function decodeFile(env, file, { onInfo, onChunk, signal } = {}) {
 }
 
 /**
- * Live microphone + system audio, mixed by scriptorium-core. With `app` (an exe name or pid) only
- * that program's sound is taken instead of everything the computer plays. Emits 'data'
- * (Float32Array), 'started' (with microphoneMuted, app), 'audio-state' ({event:'mute',source:
- * 'microphone',muted}, {event:'silent',source:'microphone',silent} or {event:'app-exited',exe}),
- * 'warning', 'error', 'end'.
+ * Live microphone + system audio, mixed by scriptorium-core. With `outputDevice` (an output device
+ * id or "default") system loopback captures that playback endpoint (and disambiguates `app`). With
+ * `app` (an exe name or pid) only that program's sound is taken instead of everything played.
+ * Emits 'data' (Float32Array), 'started' (with microphoneMuted, system, app), 'audio-state'
+ * ({event:'mute',source:'microphone',muted}, {event:'silent',source:'microphone',silent} or
+ * {event:'app-exited',exe}), 'warning', 'error', 'end'.
  */
 class Capture extends EventEmitter {
-  constructor(env, { mic = 'default', system = true, app = null }) {
+  constructor(env, { mic = 'default', system = true, outputDevice = null, app = null }) {
     super();
     this.args = ['capture', '--mic', mic];
     if (!system) this.args.push('--no-system');
+    if (outputDevice) this.args.push('--output-device', String(outputDevice));
     if (app) this.args.push('--app', String(app));
     this.env = env;
   }

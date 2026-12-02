@@ -44,6 +44,7 @@ test('detachArgs strips --detach/--stream forms without corrupting option values
   );
   assert.deepEqual(detachArgs(['--title', '--detach', '--detach=true']), ['--title', '--detach']);
   assert.deepEqual(detachArgs(['--prompt', '--stream', '--stream=true', '--no-detach']), ['--prompt', '--stream']);
+  assert.deepEqual(detachArgs(['--output-device', '--detach', '--detach=true']), ['--output-device', '--detach']);
   assert.deepEqual(detachArgs(['--title=--detach', '--detach=true']), ['--title=--detach']);
   assert.deepEqual(detachArgs(['--detach=true', '--', '--detach', '--stream']), ['--', '--detach', '--stream']);
 });

@@ -200,6 +200,12 @@ async function cmdRecordDetached(env, opts, argv) {
 /** Rejects source options that leave nothing to record or contradict each other. */
 function checkSources(opts) {
   if (opts.mic === 'none' && opts.system === false) throw new UsageError('Nothing to record: --mic none with --no-system');
+  if (opts['output-device'] !== undefined) {
+    if (opts.system === false)
+      throw new UsageError('--output-device picks an output device for system audio; it cannot go with --no-system');
+    if (!/\S/.test(String(opts['output-device'])))
+      throw new UsageError('--output-device needs an output device id (from "scriptorium devices") or "default"');
+  }
   if (opts.app !== undefined) {
     if (opts.system === false)
       throw new UsageError('--app records one program instead of all system audio; it cannot go with --no-system');
@@ -243,8 +249,9 @@ async function cmdRecord(env, opts, argv) {
   try {
     const stream = streamer(opts);
 
+    const outputDevice = opts['output-device'] !== undefined ? String(opts['output-device']).trim() : null;
     const app = opts.app !== undefined ? String(opts.app).trim() : null;
-    const capture = new Capture(env, { mic: opts.mic || 'default', system: opts.system !== false, app });
+    const capture = new Capture(env, { mic: opts.mic || 'default', system: opts.system !== false, outputDevice, app });
     const run = new TranscriptionRun({
       env,
       store,
@@ -333,8 +340,8 @@ async function cmdRecord(env, opts, argv) {
 
     // Mute / digital-silence state, kept in the state file so `status` (and the MCP tools) can show it.
     // The tray app reads this file too; phase turns "finishing" once the recording was told to stop.
-    // app: the one program recorded instead of all system audio ({ pid, exe, name }), or null.
-    const audioState = { microphoneMuted: null, microphoneSilent: false, app: null, appExited: false };
+    // outputDevice: playback endpoint name when recording system audio; app: the one program recorded instead, or null.
+    const audioState = { microphoneMuted: null, microphoneSilent: false, outputDevice: null, app: null, appExited: false };
     let stateReady = false;
     let phase = 'recording';
     let statePending = null;
@@ -398,8 +405,10 @@ async function cmdRecord(env, opts, argv) {
     };
     capture.on('started', msg => {
       audioState.microphoneMuted = msg.microphoneMuted ?? null;
+      audioState.outputDevice = msg.system ?? null;
       audioState.app = msg.app ?? null;
       if (msg.app) log(`recording only the sound of ${msg.app.name} (${msg.app.exe}, pid ${msg.app.pid})`);
+      else if (msg.system) log(`recording computer audio from ${msg.system}`);
       for (const w of audioWarnings(audioState)) log(`warning: ${w}`);
     });
     capture.on('audio-state', msg => {

@@ -97,6 +97,9 @@ const TOOLS = [
       properties: {
         mic: str('"default" (default), "none" for computer audio only, or a device id from scriptorium_list_devices.'),
         systemAudio: { type: 'boolean', description: 'Also capture what the computer plays (default true).' },
+        outputDevice: str(
+          '"default" (default) or an output device id (where output is true) from scriptorium_list_devices. Selects which playback device system audio captures (and prefers the program instance on that device when paired with `app`). Cannot go with systemAudio false.',
+        ),
         app: str(
           'Record only this program\'s sound instead of everything the computer plays: an exe name ("chrome.exe", "Zoom.exe", "ms-teams.exe") or a pid, from `apps` in scriptorium_list_devices. Its child processes are included (a browser plays from one). It must be running. Cannot go with systemAudio false.',
         ),
@@ -199,7 +202,7 @@ const TOOLS = [
   {
     name: 'scriptorium_list_devices',
     title: 'Audio devices',
-    description: 'Microphones and speakers on this computer, with ids for scriptorium_start_recording, the default of each, and for microphones whether Windows has it muted (muted: true), which records only silence. Speakers have no muted field: computer audio is recorded even when the speaker is muted. `apps` lists programs that have played sound (playing: true = right now), with the exe to pass as `app` to record only one of them; `title` is a window title, to tell which one the user means.',
+    description: 'Microphones and speakers (output devices) on this computer, with ids for scriptorium_start_recording (`mic` for input: true, `outputDevice` for output: true), the default of each, and for microphones whether Windows has it muted (muted: true), which records only silence. Speakers have no muted field: computer audio is recorded even when the speaker is muted. `apps` lists programs that have played sound (playing: true = right now), with `devices` ([{ id, playing }]) showing which output device(s) each program has an audio session on, the exe to pass as `app` to record only one of them, and `title` (a window title) to tell which one the user means.',
     inputSchema: { type: 'object', properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -385,6 +388,8 @@ function recordArgs(a) {
   const args = ['record', '--detach', ...transcribeArgs(a)];
   if (a.mic) args.push('--mic', String(a.mic));
   if (a.systemAudio === false) args.push('--no-system');
+  if (a.outputDevice !== undefined && a.outputDevice !== null && a.outputDevice !== '')
+    args.push('--output-device', String(a.outputDevice));
   if (a.app !== undefined && a.app !== null && a.app !== '') args.push('--app', String(a.app));
   if (a.duration) args.push('--duration', String(a.duration));
   return args;

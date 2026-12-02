@@ -88,9 +88,13 @@ Transcription options (transcribe, record)
 Record options
   --duration <time>       stop after e.g. 90s, 45m, 1h30m of recorded time (default: until stopped)
   --mic <id|default|none> microphone (default: system default; none = system audio only)
+  --output-device <id|default>
+                          speaker / output device for system audio (default: system default; ids from
+                          "scriptorium devices"). Also prefers a matching program instance with --app
   --no-system             do not capture system audio (microphone only)
   --app <name.exe|pid>    take only this program's sound instead of all system audio (e.g. chrome.exe,
                           zoom.exe; its child processes too). "scriptorium devices" lists candidates
+                          and which output devices each program is playing on
   --audio-out <file.wav>  save the recording here instead (the .txt goes next to it)
   --no-audio              do not keep the recording
   --detach                start in the background, print the note id and return

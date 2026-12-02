@@ -70,9 +70,10 @@ enum FormId : UINT {
     ID_LABEL,  // all field labels share it
     ID_TITLE,
     ID_SOURCE,
-    ID_APP,          // which program's sound (all of them, or one)
-    ID_APP_REFRESH,  // reloads the program list
     ID_MIC,
+    ID_OUTPUT_DEVICE,  // which playback device (speaker/headphone/virtual cable)
+    ID_APP,            // which program's sound on the chosen output device (all of them, or one)
+    ID_APP_REFRESH,    // reloads the device and program lists
     ID_LANG,
     ID_ADVANCED,
     ID_DIARIZE,
@@ -795,11 +796,24 @@ void openOutputFolder() {
 struct AppItem {
     std::wstring exe, label;
 };
-void setAppItems(const std::vector<AppItem> &apps);
+/** An output device on which a program holds an audio session, and whether it is playing there. */
+struct AppSessionDevice {
+    std::wstring id;
+    bool playing = false;
+};
+/** Raw program entry from `scriptorium devices`, before filtering by the selected output device. */
+struct AppInfo {
+    std::wstring exe, name, title;
+    bool playing = false;
+    std::vector<AppSessionDevice> devices;
+};
+void setAppItems(const std::vector<AppItem> &apps, bool keepMissing = true);
+void updateAppsForSelectedSpeaker(bool keepMissing);
 
 /** What the user picked last time, kept in <data>\gui.json. */
 struct Settings {
     int source = 0;  // 0 microphone + computer audio, 1 computer audio only, 2 microphone only
+    std::wstring outputDevice = L"default";
     std::wstring app;  // exe of the one program whose sound is recorded; empty = all programs
     std::wstring mic = L"default";
     std::wstring lang = L"ko";
@@ -808,19 +822,22 @@ struct Settings {
 
 struct Form {
     HWND header = nullptr;
-    std::vector<HWND> labels;  // 제목, 소리, 프로그램, 마이크, 언어, 화자 수, 시간 제한, 단어 힌트
-    HWND title = nullptr, source = nullptr, app = nullptr, appRefresh = nullptr, mic = nullptr, lang = nullptr;
+    std::vector<HWND> labels;  // 제목, 소리, 마이크, 스피커, 프로그램, 언어, 화자 수, 시간 제한, 단어 힌트
+    HWND title = nullptr, source = nullptr, mic = nullptr, output = nullptr, app = nullptr, appRefresh = nullptr, lang = nullptr;
     HWND advanced = nullptr, diarize = nullptr, speakers = nullptr, duration = nullptr, prompt = nullptr;
     HWND start = nullptr, transcribe = nullptr, clean = nullptr, status = nullptr;
     bool statusError = false;
-    std::vector<std::wstring> micIds;  // parallel to the mic combo's items
-    std::vector<std::wstring> appExes;  // parallel to the program combo's items; "" = all programs
+    std::vector<std::wstring> micIds;     // parallel to the mic combo's items
+    std::vector<std::wstring> outputIds;  // parallel to the speaker combo's items
+    std::wstring defaultOutputId;         // endpoint id of Windows' default playback device
+    std::vector<AppInfo> allApps;         // last loaded apps across all output devices
+    std::vector<std::wstring> appExes;    // parallel to the program combo's items; "" = all programs
     bool starting = false;
     bool transcribing = false;
     bool cleaning = false;  // from choosing what to delete until it is done
     bool listsLoading = false;
     Settings settings;
-    bool listsLoaded = false;  // the microphone list came back at least once
+    bool listsLoaded = false;  // the device lists came back at least once
     bool appsLoaded = false;   // the program list came back at least once
 } form;
 
@@ -858,6 +875,8 @@ void loadSettings() {
     if (!ok || !parseJson(text, j) || j.type != Json::Object) return;
     Settings &s = form.settings;
     s.source = std::clamp((int)j.number(L"source", 0), 0, 2);
+    s.outputDevice = j.text(L"outputDevice", L"default");
+    if (s.outputDevice.empty()) s.outputDevice = L"default";
     s.app = j.text(L"app");
     s.mic = j.text(L"mic", L"default");
     s.lang = j.text(L"lang", L"ko");
@@ -866,7 +885,9 @@ void loadSettings() {
 
 void saveSettings() {
     const Settings &s = form.settings;
-    std::string json = "{\"source\":" + std::to_string(s.source) + ",\"app\":" + jsonString(s.app) +
+    std::string json = "{\"source\":" + std::to_string(s.source) +
+                       ",\"outputDevice\":" + jsonString(s.outputDevice) +
+                       ",\"app\":" + jsonString(s.app) +
                        ",\"mic\":" + jsonString(s.mic) +
                        ",\"lang\":" + jsonString(s.lang) + ",\"advanced\":" + (s.advanced ? "true" : "false") + "}\n";
     makeDirs(g.paths.dataDir);
@@ -883,8 +904,9 @@ void setFormStatus(const std::wstring &text, bool error) {
 
 void updateFormEnabled() {
     int source = (int)SendMessageW(form.source, CB_GETCURSEL, 0, 0);
-    EnableWindow(form.mic, source != 1);  // computer audio only: no microphone to pick
-    EnableWindow(form.app, source != 2);  // microphone only: no program sound
+    EnableWindow(form.mic, source != 1);     // computer audio only: no microphone to pick
+    EnableWindow(form.output, source != 2);  // microphone only: no output device to pick
+    EnableWindow(form.app, source != 2);     // microphone only: no program sound
     EnableWindow(form.appRefresh, source != 2 && !form.listsLoading);
     EnableWindow(form.start, !form.starting);
     if (form.transcribe) EnableWindow(form.transcribe, !form.transcribing);
@@ -914,14 +936,18 @@ void createForm() {
     label(L"소리");
     form.source = combo(ID_SOURCE, CBS_DROPDOWNLIST);
     for (const wchar_t *s : kSources) SendMessageW(form.source, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
-    label(L"프로그램");
-    form.app = combo(ID_APP, CBS_DROPDOWNLIST);
-    form.appRefresh = makeChild(L"BUTTON", L"새로고침", BS_PUSHBUTTON | WS_TABSTOP, ID_APP_REFRESH, g.font);
-    setAppItems({});
     label(L"마이크");
     form.mic = combo(ID_MIC, CBS_DROPDOWNLIST);
     SendMessageW(form.mic, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"기본 마이크"));
     form.micIds = {L"default"};
+    label(L"스피커");
+    form.output = combo(ID_OUTPUT_DEVICE, CBS_DROPDOWNLIST);
+    SendMessageW(form.output, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"기본 스피커"));
+    form.outputIds = {L"default"};
+    label(L"프로그램");
+    form.app = combo(ID_APP, CBS_DROPDOWNLIST);
+    form.appRefresh = makeChild(L"BUTTON", L"새로고침", BS_PUSHBUTTON | WS_TABSTOP, ID_APP_REFRESH, g.font);
+    setAppItems({}, true);
     label(L"언어");
     form.lang = combo(ID_LANG, CBS_DROPDOWNLIST);
     for (auto &l : kLanguages) SendMessageW(form.lang, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(l[1]));
@@ -942,6 +968,7 @@ void createForm() {
     const Settings &s = form.settings;
     SendMessageW(form.source, CB_SETCURSEL, s.source, 0);
     SendMessageW(form.mic, CB_SETCURSEL, 0, 0);
+    SendMessageW(form.output, CB_SETCURSEL, 0, 0);
     int lang = 0;
     for (int i = 0; i < (int)std::size(kLanguages); i++)
         if (s.lang == kLanguages[i][0]) lang = i;
@@ -956,7 +983,7 @@ int layoutForm(int m, int y, int w) {
     SetWindowPos(form.header, nullptr, m, y, w, S(20), SWP_NOZORDER);
     y += S(26);
     bool advanced = Button_GetCheck(form.advanced) == BST_CHECKED;
-    HWND fields[] = {form.title, form.source, form.app, form.mic, form.lang};
+    HWND fields[] = {form.title, form.source, form.mic, form.output, form.app, form.lang};
     constexpr int kFields = (int)std::size(fields);
     for (int i = 0; i < kFields; i++) {
         SetWindowPos(form.labels[i], nullptr, m, y, labelW - S(6), rowH, SWP_NOZORDER);
@@ -1013,14 +1040,17 @@ int layoutForm(int m, int y, int w) {
     return y;
 }
 
-// -- the microphone list, loaded off the UI thread through the CLI --
+// -- audio device and program lists, loaded off the UI thread through the CLI --
 
 struct Lists {
     bool devicesOk = false;
-    std::vector<std::pair<std::wstring, std::wstring>> mics;  // id, label
+    std::vector<std::pair<std::wstring, std::wstring>> mics;     // id, label
     std::wstring defaultMic;
+    std::vector<std::pair<std::wstring, std::wstring>> outputs;  // id, label
+    std::wstring defaultOutput;
+    std::wstring defaultOutputId;
     bool appsOk = false;
-    std::vector<AppItem> apps;  // programs with an audio session, playing ones first
+    std::vector<AppInfo> apps;  // programs with an audio session, across all output devices
 };
 
 std::wstring lowerText(std::wstring s) {
@@ -1028,11 +1058,21 @@ std::wstring lowerText(std::wstring s) {
     return s;
 }
 
+std::wstring selectedOutputId() {
+    int cur = (int)SendMessageW(form.output, CB_GETCURSEL, 0, 0);
+    return (cur >= 0 && cur < (int)form.outputIds.size()) ? form.outputIds[cur] : L"default";
+}
+
+std::wstring effectiveOutputId() {
+    std::wstring id = selectedOutputId();
+    return (id.empty() || id == L"default") ? form.defaultOutputId : id;
+}
+
 /**
- * Fills the program combo: 모든 프로그램, then `apps`. The current choice (before the first load,
- * the saved one) stays selected, listed even when that program is not running right now.
+ * Fills the program combo: 모든 프로그램, then `apps`. When `keepMissing` is true, the current
+ * choice (before the first load, the saved one) stays selected even if not running right now.
  */
-void setAppItems(const std::vector<AppItem> &apps) {
+void setAppItems(const std::vector<AppItem> &apps, bool keepMissing) {
     std::wstring current = form.settings.app;
     int cur = (int)SendMessageW(form.app, CB_GETCURSEL, 0, 0);
     if (form.appsLoaded && cur >= 0 && cur < (int)form.appExes.size()) current = form.appExes[cur];
@@ -1046,9 +1086,59 @@ void setAppItems(const std::vector<AppItem> &apps) {
         form.appExes.push_back(exe);
     };
     for (const AppItem &a : apps) add(a.exe, a.label);
-    if (!current.empty() && sel == 0) add(current, current + L" (실행 중이 아님)");
+    if (keepMissing && !current.empty() && sel == 0) add(current, current + L" (실행 중이 아님)");
     SendMessageW(form.app, CB_SETCURSEL, sel, 0);
     form.appsLoaded = form.appsLoaded || !apps.empty() || form.listsLoaded;
+}
+
+/** Filters `form.allApps` to programs with an audio session on the currently selected speaker. */
+void updateAppsForSelectedSpeaker(bool keepMissing) {
+    std::wstring targetDev = effectiveOutputId();
+    struct Candidate {
+        std::wstring exe, name, title;
+        bool playing = false;
+    };
+    std::vector<Candidate> filtered;
+    for (const AppInfo &a : form.allApps) {
+        bool matched = false;
+        bool playingOnDev = false;
+        if (!targetDev.empty() && !a.devices.empty()) {
+            for (const AppSessionDevice &d : a.devices) {
+                if (d.id == targetDev) {
+                    matched = true;
+                    playingOnDev = playingOnDev || d.playing;
+                }
+            }
+        } else if (a.devices.empty()) {
+            // fallback if an older scriptorium-core did not report per-device sessions
+            matched = true;
+            playingOnDev = a.playing;
+        }
+        if (!matched) continue;
+        // One item per exe on this output device: prefer one playing sound, then a window title.
+        std::wstring key = lowerText(a.exe);
+        auto it = std::find_if(filtered.begin(), filtered.end(),
+                               [&](const Candidate &c) { return lowerText(c.exe) == key; });
+        if (it == filtered.end()) {
+            filtered.push_back({a.exe, a.name, a.title, playingOnDev});
+        } else if ((playingOnDev && !it->playing) ||
+                   (playingOnDev == it->playing && it->title.empty() && !a.title.empty())) {
+            *it = {a.exe, a.name, a.title, playingOnDev};
+        }
+    }
+    std::sort(filtered.begin(), filtered.end(), [](const Candidate &a, const Candidate &b) {
+        if (a.playing != b.playing) return a.playing > b.playing;
+        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+    });
+    std::vector<AppItem> items;
+    items.reserve(filtered.size());
+    for (const Candidate &c : filtered) {
+        std::wstring label = c.name.empty() ? c.exe : c.name;
+        if (!c.title.empty() && c.title != label) label += L" — " + c.title;
+        if (!c.playing) label += L" (소리 없음)";
+        items.push_back({c.exe, label});
+    }
+    setAppItems(items, keepMissing);
 }
 
 std::vector<std::wstring> cliArgs(std::initializer_list<std::wstring> rest) {
@@ -1075,23 +1165,36 @@ void requestLists() {
             if (const Json *audio = j.get(L"audio"); audio && audio->type == Json::Array) {
                 lists->devicesOk = true;
                 for (const Json &dev : audio->arr) {
-                    if (!dev.flag(L"input")) continue;
+                    std::wstring id = dev.text(L"id");
                     std::wstring name = dev.text(L"name");
-                    if (dev.flag(L"default")) lists->defaultMic = name;
-                    lists->mics.emplace_back(dev.text(L"id"), name + (dev.flag(L"muted") ? L" (음소거됨)" : L""));
+                    if (dev.flag(L"input")) {
+                        if (dev.flag(L"default")) lists->defaultMic = name;
+                        lists->mics.emplace_back(id, name + (dev.flag(L"muted") ? L" (음소거됨)" : L""));
+                    } else if (dev.flag(L"output")) {
+                        if (dev.flag(L"default")) {
+                            lists->defaultOutput = name;
+                            lists->defaultOutputId = id;
+                        }
+                        lists->outputs.emplace_back(id, name);
+                    }
                 }
             }
             if (const Json *apps = j.get(L"apps"); apps && apps->type == Json::Array) {
                 lists->appsOk = true;
-                std::set<std::wstring> seen;  // one item per program: `record --app <exe>` picks the instance
                 for (const Json &app : apps->arr) {
-                    std::wstring exe = app.text(L"exe");
-                    if (exe.empty() || !seen.insert(lowerText(exe)).second) continue;
-                    std::wstring label = app.text(L"name", exe);
-                    std::wstring title = app.text(L"title");
-                    if (!title.empty() && title != label) label += L" — " + title;
-                    if (!app.flag(L"playing")) label += L" (소리 없음)";
-                    lists->apps.push_back({exe, label});
+                    AppInfo info;
+                    info.exe = app.text(L"exe");
+                    if (info.exe.empty()) continue;
+                    info.name = app.text(L"name", info.exe);
+                    info.title = app.text(L"title");
+                    info.playing = app.flag(L"playing");
+                    if (const Json *devs = app.get(L"devices"); devs && devs->type == Json::Array) {
+                        for (const Json &sd : devs->arr) {
+                            std::wstring id = sd.text(L"id");
+                            if (!id.empty()) info.devices.push_back({id, sd.flag(L"playing")});
+                        }
+                    }
+                    lists->apps.push_back(std::move(info));
                 }
             }
         }
@@ -1101,25 +1204,50 @@ void requestLists() {
 
 void applyLists(std::unique_ptr<Lists> lists) {
     form.listsLoading = false;
-    if (lists->appsOk) setAppItems(lists->apps);
-    updateFormEnabled();
+    bool firstLoad = !form.listsLoaded;
+    bool outputKept = true;
     if (lists->devicesOk) {
-        int cur = std::max(0, (int)SendMessageW(form.mic, CB_GETCURSEL, 0, 0));
-        std::wstring current = cur < (int)form.micIds.size() ? form.micIds[cur] : L"default";
-        if (!form.listsLoaded) current = form.settings.mic;  // first load: the saved choice
+        int micCur = std::max(0, (int)SendMessageW(form.mic, CB_GETCURSEL, 0, 0));
+        std::wstring currentMic = micCur < (int)form.micIds.size() ? form.micIds[micCur] : L"default";
+        if (firstLoad) currentMic = form.settings.mic;  // first load: the saved choice
+
+        std::wstring currentOutput = firstLoad ? form.settings.outputDevice : selectedOutputId();
         form.listsLoaded = true;
+
         SendMessageW(form.mic, CB_RESETCONTENT, 0, 0);
         form.micIds = {L"default"};
-        std::wstring def = lists->defaultMic.empty() ? L"기본 마이크" : L"기본 마이크 (" + lists->defaultMic + L")";
-        SendMessageW(form.mic, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(def.c_str()));
-        int sel = 0;
+        std::wstring defMic = lists->defaultMic.empty() ? L"기본 마이크" : L"기본 마이크 (" + lists->defaultMic + L")";
+        SendMessageW(form.mic, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(defMic.c_str()));
+        int micSel = 0;
         for (auto &[id, label] : lists->mics) {
             SendMessageW(form.mic, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
-            if (id == current) sel = (int)form.micIds.size();
+            if (id == currentMic) micSel = (int)form.micIds.size();
             form.micIds.push_back(id);
         }
-        SendMessageW(form.mic, CB_SETCURSEL, sel, 0);
+        SendMessageW(form.mic, CB_SETCURSEL, micSel, 0);
+
+        form.defaultOutputId = lists->defaultOutputId;
+        SendMessageW(form.output, CB_RESETCONTENT, 0, 0);
+        form.outputIds = {L"default"};
+        std::wstring defOut =
+            lists->defaultOutput.empty() ? L"기본 스피커" : L"기본 스피커 (" + lists->defaultOutput + L")";
+        SendMessageW(form.output, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(defOut.c_str()));
+        int outSel = 0;
+        for (auto &[id, label] : lists->outputs) {
+            SendMessageW(form.output, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+            if (id == currentOutput) outSel = (int)form.outputIds.size();
+            form.outputIds.push_back(id);
+        }
+        outputKept = (currentOutput == L"default" || outSel != 0);
+        SendMessageW(form.output, CB_SETCURSEL, outSel, 0);
     }
+    if (lists->appsOk) {
+        form.allApps = std::move(lists->apps);
+        updateAppsForSelectedSpeaker(outputKept);
+    } else if (lists->devicesOk) {
+        updateAppsForSelectedSpeaker(outputKept);
+    }
+    updateFormEnabled();
 }
 
 // -- starting a recording --
@@ -1160,11 +1288,13 @@ void startRecording(bool overwrite = false) {
     }
     std::wstring typed = windowText(form.title);
     int source = std::max(0, (int)SendMessageW(form.source, CB_GETCURSEL, 0, 0));
-    int appSel = std::max(0, (int)SendMessageW(form.app, CB_GETCURSEL, 0, 0));
-    std::wstring appExe = appSel < (int)form.appExes.size() ? form.appExes[appSel] : L"";
     int micSel = std::max(0, (int)SendMessageW(form.mic, CB_GETCURSEL, 0, 0));
     std::wstring micId = micSel < (int)form.micIds.size() ? form.micIds[micSel] : L"default";
     if (!form.listsLoaded) micId = form.settings.mic;  // the list (with the saved choice) has not arrived yet
+    std::wstring outputId = selectedOutputId();
+    if (!form.listsLoaded) outputId = form.settings.outputDevice;
+    int appSel = std::max(0, (int)SendMessageW(form.app, CB_GETCURSEL, 0, 0));
+    std::wstring appExe = appSel < (int)form.appExes.size() ? form.appExes[appSel] : L"";
     int langSel = std::clamp((int)SendMessageW(form.lang, CB_GETCURSEL, 0, 0), 0, (int)std::size(kLanguages) - 1);
     bool advanced = Button_GetCheck(form.advanced) == BST_CHECKED;
     bool diarize = advanced && Button_GetCheck(form.diarize) == BST_CHECKED;
@@ -1182,14 +1312,18 @@ void startRecording(bool overwrite = false) {
     if (overwrite) args.push_back(L"--overwrite");
     if (source == 1) args.insert(args.end(), {L"--mic", L"none"});
     else args.insert(args.end(), {L"--mic", micId});
-    if (source == 2) args.push_back(L"--no-system");
-    else if (!appExe.empty()) args.insert(args.end(), {L"--app", appExe});
+    if (source == 2) {
+        args.push_back(L"--no-system");
+    } else {
+        if (!outputId.empty() && outputId != L"default") args.insert(args.end(), {L"--output-device", outputId});
+        if (!appExe.empty()) args.insert(args.end(), {L"--app", appExe});
+    }
     if (diarize) args.push_back(L"--diarize");
     if (!speakers.empty()) args.insert(args.end(), {L"--speakers", speakers});
     if (!duration.empty()) args.insert(args.end(), {L"--duration", duration});
     if (!prompt.empty()) args.insert(args.end(), {L"--prompt", prompt});
 
-    form.settings = {source, appExe, micId, kLanguages[langSel][0], advanced};
+    form.settings = {source, outputId, appExe, micId, kLanguages[langSel][0], advanced};
     saveSettings();
     form.starting = true;
     updateFormEnabled();
@@ -1949,6 +2083,9 @@ void onCommand(UINT id, UINT code) {
     case ID_SOURCE:
         if (code == CBN_SELCHANGE) updateFormEnabled();
         break;
+    case ID_OUTPUT_DEVICE:
+        if (code == CBN_SELCHANGE) updateAppsForSelectedSpeaker(false);
+        break;
     case ID_APP_REFRESH:
         if (code == BN_CLICKED) requestLists();
         break;
@@ -2012,6 +2149,7 @@ void writeProbe() {
     json += ",\"outputDir\":" + jsonString(p.outputDir);
     json += std::string(",\"darkMode\":") + (g.darkMode ? "true" : "false");
     json += std::string(",\"dropAccept\":") + (((GetWindowLongPtrW(g.wnd, GWL_EXSTYLE) & WS_EX_ACCEPTFILES) != 0) ? "true" : "false");
+    json += std::string(",\"hasOutputDevice\":") + (form.output != nullptr ? "true" : "false");
     json += ",\"activities\":[";
     for (size_t i = 0; i < g.activities.size(); i++) {
         const Activity &a = g.activities[i];
