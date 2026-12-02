@@ -1368,6 +1368,9 @@ void onTranscribeDone(std::unique_ptr<TranscribeResult> res) {
         }
         setFormStatus(L"전사를 취소했어요.", false);
         SetTimer(g.wnd, TIMER_CLEAR_STATUS, 4000, nullptr);
+    } else if (res->message.rfind(L"Empty file (0 bytes)", 0) == 0) {
+        // e.g. a cloud-drive recording that never finished syncing
+        setFormStatus(L"빈 파일(0바이트)이라 전사할 수 없어요. 파일이 끝까지 저장·동기화됐는지 확인해 주세요.", true);
     } else {
         setFormStatus(res->message, true);
     }
@@ -1540,8 +1543,30 @@ std::vector<Finished> scanRunDir() {
     return finished;
 }
 
+/**
+ * Also puts the outcome in the window's status line: a toast can be held back (Do not disturb,
+ * Focus), and a failure the user never sees looks like nothing happened.
+ */
+void showFinishedInWindow(const std::vector<Finished> &finished) {
+    if (!form.status || form.starting || form.transcribing) return;
+    int failed = (int)std::count_if(finished.begin(), finished.end(), [](const Finished &x) { return !x.ok; });
+    std::wstring text;
+    if (finished.size() == 1) {
+        const Finished &fin = finished[0];
+        std::wstring what = fin.recording ? L"녹음" : L"파일 전사";
+        text = L"'" + fin.title + L"' " + what + (fin.ok ? L" 완료" : L" 실패");
+        if (!fin.ok && !fin.error.empty()) text += L": " + fin.error;
+    } else {
+        text = std::to_wstring(finished.size()) + L"개 작업이 끝났어요";
+        if (failed) text += L" · 실패 " + std::to_wstring(failed) + L"개";
+    }
+    setFormStatus(text, failed > 0);
+    if (!failed) SetTimer(g.wnd, TIMER_CLEAR_STATUS, 8000, nullptr);
+}
+
 void announce(const std::vector<Finished> &finished) {
     if (finished.empty()) return;
+    showFinishedInWindow(finished);
     if (finished.size() == 1) {
         const Finished &fin = finished[0];
         std::wstring what = fin.recording ? L"녹음" : L"파일 전사";
