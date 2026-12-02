@@ -1,24 +1,24 @@
 'use strict';
-// WAV output and small sample helpers. Audio is 16 kHz mono float32 throughout.
+// Streaming 16-bit mono PCM WAV writer (16 kHz) and RMS helper.
 
 const fs = require('node:fs');
-
 const SAMPLE_RATE = 16000;
-const HEADER_PATCH_BYTES = SAMPLE_RATE * 2 * 10; // patch header every ~10 s of 16-bit mono PCM
+const HEADER_PATCH_BYTES = SAMPLE_RATE * 2 * 10;
 
-// ---- WAV output --------------------------------------------------------------
+function header(dataBytes) {
+  const h = Buffer.alloc(44);
+  h.write('RIFF', 0); h.writeUInt32LE(36 + dataBytes, 4); h.write('WAVEfmt ', 8);
+  h.writeUInt32LE(16, 16); h.writeUInt16LE(1, 20); h.writeUInt16LE(1, 22);
+  h.writeUInt32LE(SAMPLE_RATE, 24); h.writeUInt32LE(SAMPLE_RATE * 2, 28);
+  h.writeUInt16LE(2, 32); h.writeUInt16LE(16, 34); h.write('data', 36); h.writeUInt32LE(dataBytes, 40);
+  return h;
+}
 
-/** Streams 16-bit PCM mono WAV; the header is patched periodically and on close. */
 class WavWriter {
   constructor(file, { headerPatchBytes = HEADER_PATCH_BYTES } = {}) {
-    this.file = file;
-    this.fd = fs.openSync(file, 'w');
-    this.bytes = 0;
-    this.lastPatchedBytes = 0;
-    this.headerPatchBytes = headerPatchBytes;
+    Object.assign(this, { file, fd: fs.openSync(file, 'w'), bytes: 0, lastPatchedBytes: 0, headerPatchBytes });
     fs.writeSync(this.fd, header(0), 0, 44, 0);
   }
-
   write(samples) {
     if (this.fd === null) throw new Error('WavWriter is closed');
     if (!samples.length) return;
@@ -29,48 +29,19 @@ class WavWriter {
     }
     fs.writeSync(this.fd, buf, 0, buf.length, 44 + this.bytes);
     this.bytes += buf.length;
-    if (this.bytes - this.lastPatchedBytes >= this.headerPatchBytes) {
-      this.flushHeader();
-    }
+    if (this.bytes - this.lastPatchedBytes >= this.headerPatchBytes) this.flushHeader();
   }
-
   flushHeader() {
     if (this.fd === null) return;
     fs.writeSync(this.fd, header(this.bytes), 0, 44, 0);
     this.lastPatchedBytes = this.bytes;
   }
-
   close() {
-    if (this.fd === null) return { path: this.file, seconds: this.bytes / 2 / SAMPLE_RATE };
-    try {
-      this.flushHeader();
-      return { path: this.file, seconds: this.bytes / 2 / SAMPLE_RATE };
-    } finally {
-      fs.closeSync(this.fd);
-      this.fd = null;
-    }
+    const res = { path: this.file, seconds: this.bytes / 2 / SAMPLE_RATE };
+    if (this.fd === null) return res;
+    try { this.flushHeader(); return res; } finally { fs.closeSync(this.fd); this.fd = null; }
   }
 }
-
-function header(dataBytes) {
-  const h = Buffer.alloc(44);
-  h.write('RIFF', 0);
-  h.writeUInt32LE(36 + dataBytes, 4);
-  h.write('WAVE', 8);
-  h.write('fmt ', 12);
-  h.writeUInt32LE(16, 16);
-  h.writeUInt16LE(1, 20); // PCM
-  h.writeUInt16LE(1, 22); // mono
-  h.writeUInt32LE(SAMPLE_RATE, 24);
-  h.writeUInt32LE(SAMPLE_RATE * 2, 28);
-  h.writeUInt16LE(2, 32);
-  h.writeUInt16LE(16, 34);
-  h.write('data', 36);
-  h.writeUInt32LE(dataBytes, 40);
-  return h;
-}
-
-// ---- helpers ------------------------------------------------------------------
 
 function rms(samples) {
   let s = 0;
