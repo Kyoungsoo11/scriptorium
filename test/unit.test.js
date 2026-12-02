@@ -63,16 +63,46 @@ test('renderers', () => {
   assert.match(render(segs, 'md', { title: 'T' }), /^# T\n\n\*\*SPEAKER_00\*\* \(1:02:03\)\n문장/);
 });
 
-test('WavWriter writes a valid header', () => {
-  const file = path.join(os.tmpdir(), `scriptorium-test-${process.pid}.wav`);
-  const w = new WavWriter(file);
-  w.write(new Float32Array(16000).fill(0.5));
-  assert.equal(w.close().seconds, 1);
-  const buf = fs.readFileSync(file);
-  assert.equal(buf.toString('ascii', 0, 4), 'RIFF');
-  assert.equal(buf.readUInt32LE(40), 32000);
-  assert.equal(buf.readInt16LE(44), Math.round(0.5 * 0x7fff));
-  fs.rmSync(file);
+test('WavWriter writes a valid header and readWavMonoFloat round-trips samples and edge cases', () => {
+  const { readWavMonoFloat } = require('../src/audio');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptorium-wav-read-'));
+  try {
+    const file = path.join(dir, 'sample.wav');
+    const w = new WavWriter(file);
+    // > 32,768 samples (> 65,536 bytes) to exercise multi-chunk reading
+    w.write(new Float32Array(40000).fill(0.5));
+    w.write(new Float32Array([0.25, -0.25]));
+    assert.equal(w.close().seconds, 40002 / 16000);
+    assert.throws(() => w.write(new Float32Array([0.1])), /closed/);
+    const buf = fs.readFileSync(file);
+    assert.equal(buf.toString('ascii', 0, 4), 'RIFF');
+    assert.equal(buf.readUInt32LE(40), 80004);
+    assert.equal(buf.readInt16LE(44), Math.round(0.5 * 0x7fff));
+    const back = readWavMonoFloat(file);
+    assert.equal(back.length, 40002);
+    assert.ok(Math.abs(back[0] - 0.5) < 1e-3);
+    assert.ok(Math.abs(back[40000] - 0.25) < 1e-3);
+    assert.ok(Math.abs(back[40001] + 0.25) < 1e-3);
+
+    // Extra JUNK chunk before data chunk is skipped cleanly
+    const junk = Buffer.alloc(12);
+    junk.write('JUNK', 0); junk.writeUInt32LE(4, 4);
+    const withJunk = Buffer.concat([buf.subarray(0, 36), junk, buf.subarray(36)]);
+    withJunk.writeUInt32LE(withJunk.length - 8, 4);
+    const junkFile = path.join(dir, 'junk.wav');
+    fs.writeFileSync(junkFile, withJunk);
+    assert.equal(readWavMonoFloat(junkFile).length, 40002);
+
+    // Empty / truncated files return empty Float32Array; non-WAV throws
+    const emptyFile = path.join(dir, 'empty.wav');
+    fs.writeFileSync(emptyFile, Buffer.alloc(10));
+    assert.equal(readWavMonoFloat(emptyFile).length, 0);
+    const badFile = path.join(dir, 'bad.wav');
+    fs.writeFileSync(badFile, Buffer.alloc(64, 0x41));
+    assert.throws(() => readWavMonoFloat(badFile), /Invalid WAV/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('WavWriter patches header periodically and on flushHeader() so crashed recordings remain valid', () => {
@@ -143,9 +173,19 @@ test('app command reports a missing tray app instead of failing silently', () =>
   assert.match(r.stderr, /scripts\\build-app\.cmd/);
 });
 
-test('resolveEnv points at the tray app', () => {
+test('resolveEnv points at the tray app, cacheDir, and prefers q4_k model when present', () => {
   const { resolveEnv } = require('../src/env');
-  assert.equal(path.basename(resolveEnv().appExe), 'Scriptorium.exe');
+  const env = resolveEnv();
+  assert.equal(path.basename(env.appExe), 'Scriptorium.exe');
+  assert.equal(path.basename(env.cacheDir), 'cache');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptorium-models-'));
+  try {
+    assert.equal(path.basename(resolveEnv({ 'models-dir': dir }).whisperModel), 'ggml-large-v3-turbo-q5_0.bin');
+    fs.writeFileSync(path.join(dir, 'ggml-large-v3-turbo-q4_k.bin'), '');
+    assert.equal(path.basename(resolveEnv({ 'models-dir': dir }).whisperModel), 'ggml-large-v3-turbo-q4_k.bin');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('activity files: transcribe state is written whole and removed, finished notices are safe names', () => {

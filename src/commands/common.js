@@ -35,7 +35,7 @@ const runningRecordings = env => stateFiles(env).filter(s => alive(s.pid) || (fs
 const runningTranscriptions = env => stateFiles(env, 'transcribe-').filter(s => alive(s.pid));
 const busyFiles = env => [...runningRecordings(env), ...runningTranscriptions(env)];
 const autoThreads = (env, cpus = os.availableParallelism?.() ?? os.cpus().length) =>
-  Math.max(2, Math.min(8, Math.floor(cpus / (runningRecordings(env).length + runningTranscriptions(env).length + 1))));
+  Math.max(2, Math.min(4, Math.floor(cpus / (2 * (runningRecordings(env).length + runningTranscriptions(env).length + 1)))));
 
 function transcriptionOptions(opts, env) {
   if (opts.backend && !['auto', 'cpu', 'gpu'].includes(opts.backend)) throw new UsageError('--backend takes auto, cpu or gpu');

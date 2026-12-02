@@ -14,7 +14,24 @@ const isSparse = s => (s.end - s.start) / 1000 >= 4 && textLength(s.text) / ((s.
 function concat(arrays) {
   const out = new Float32Array(arrays.reduce((s, a) => s + a.length, 0));
   let off = 0;
-  for (const a of arrays) { out.set(a, off); off += a.length; }
+  for (let i = 0; i < arrays.length; i++) {
+    const a = arrays[i];
+    if (a instanceof Int16Array) {
+      for (let j = 0; j < a.length; j++) out[off + j] = a[j] / 32768;
+    } else {
+      out.set(a, off);
+    }
+    off += a.length;
+  }
+  return out;
+}
+
+function floatToInt16(samples) {
+  const out = new Int16Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    const v = Math.max(-1, Math.min(1, samples[i]));
+    out[i] = Math.round(v < 0 ? v * 0x8000 : v * 0x7fff);
+  }
   return out;
 }
 
@@ -189,7 +206,7 @@ function foldMinorSpeakers(turns) {
   return turns.map(t => (minor.has(t.speaker) ? { ...t, speaker: nearestSpeaker((t.start + t.end) / 2, major) } : t));
 }
 
-function diarize(env, audio, { speakers, threshold = 0.7, threads = 8 } = {}) {
+function diarize(env, audio, { speakers, threshold = 0.7, threads = 4 } = {}) {
   const sd = new (sherpaMod().OfflineSpeakerDiarization)({
     segmentation: { pyannote: { model: env.segmentationModel }, numThreads: threads, debug: false },
     embedding: { model: env.embeddingModel, numThreads: threads, debug: false },
@@ -216,5 +233,5 @@ function assignSpeakers(segments, turns) {
 
 module.exports = {
   SR, SpeechDetector, ChunkPacker, toOriginalMs, mapSegments, quietShare, uncoveredChunk, uncoveredChunks,
-  isDuplicate, isSparse, isHallucination, keepRetrySegment, diarize, foldMinorSpeakers, assignSpeakers, concat, MAX_CHUNK,
+  isDuplicate, isSparse, isHallucination, keepRetrySegment, diarize, foldMinorSpeakers, assignSpeakers, concat, floatToInt16, MAX_CHUNK,
 };

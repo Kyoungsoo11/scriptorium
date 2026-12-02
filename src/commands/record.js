@@ -7,7 +7,7 @@ const { spawn } = require('node:child_process');
 
 const { UsageError } = require('../store');
 const { parseDuration, stripFlags } = require('../args');
-const { WavWriter, rms } = require('../audio');
+const { WavWriter, readWavMonoFloat, rms } = require('../audio');
 const { Capture } = require('../native');
 const { TranscriptionRun } = require('../transcriber');
 const { fromAltEntries } = require('../format');
@@ -162,7 +162,10 @@ async function cmdRecord(env, opts, argv) {
       outputDevice: opts['output-device'] !== undefined ? String(opts['output-device']).trim() : null,
       app: opts.app !== undefined ? String(opts.app).trim() : null,
     });
-    const run = new TranscriptionRun({ env, store, note: { title, type: 'recording' }, options, log, onEvent: stream || undefined, textPath: paths.txt });
+    const run = new TranscriptionRun({
+      env, store, note: { title, type: 'recording' }, options, log, onEvent: stream || undefined, textPath: paths.txt,
+      loadAudio: paths.wav ? () => readWavMonoFloat(paths.wav) : null,
+    });
     let id, statePath, stopFile, pauseFile, wav = null;
     const dropWav = () => { try { wav?.close(); } catch {} if (wav) fs.rmSync(wav.file, { force: true }); };
     try {

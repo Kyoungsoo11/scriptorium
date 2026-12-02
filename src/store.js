@@ -40,14 +40,22 @@ class Store {
   decode(row) { return { ...row, metadata: row.metadata ? JSON.parse(row.metadata) : null }; }
 
   backfillSearchIndex() {
-    const missing = this.q(
-      `SELECT n.id, n.title, (SELECT c.content_text FROM note_components c WHERE c.note_id = n.id AND c.component_type = 'transcript' ORDER BY c.created_at LIMIT 1) AS content_text
-       FROM lecture_notes n WHERE NOT EXISTS (SELECT 1 FROM note_search_fts f WHERE f.note_id = n.id)`,
+    const stale = this.q(
+      `SELECT n.id, n.title,
+              EXISTS (SELECT 1 FROM note_search_fts f WHERE f.note_id = n.id) AS indexed,
+              (SELECT c.content_text FROM note_components c WHERE c.note_id = n.id AND c.component_type = 'transcript' ORDER BY c.created_at LIMIT 1) AS content_text
+       FROM lecture_notes n
+       WHERE NOT EXISTS (SELECT 1 FROM note_search_fts f WHERE f.note_id = n.id)
+          OR (EXISTS (SELECT 1 FROM note_search_fts f WHERE f.note_id = n.id AND f.transcript_text = '')
+              AND EXISTS (SELECT 1 FROM note_components c WHERE c.note_id = n.id AND c.component_type = 'transcript' AND COALESCE(c.content_text, '') NOT IN ('', '[]')))`,
     ).all();
-    if (!missing.length) return;
+    const rows = stale.map(r => ({ id: r.id, title: r.title, indexed: r.indexed, text: extractTranscriptText(r.content_text) }))
+      .filter(r => !r.indexed || r.text);
+    if (!rows.length) return;
+    const del = this.q('DELETE FROM note_search_fts WHERE note_id = ?');
     const ins = this.q('INSERT INTO note_search_fts (note_id, title, transcript_text) VALUES (?, ?, ?)');
     this.db.exec('BEGIN');
-    try { for (const r of missing) ins.run(r.id, r.title, extractTranscriptText(r.content_text)); this.db.exec('COMMIT'); }
+    try { for (const r of rows) { if (r.indexed) del.run(r.id); ins.run(r.id, r.title, r.text); } this.db.exec('COMMIT'); }
     catch (e) { this.db.exec('ROLLBACK'); throw e; }
   }
 
@@ -109,13 +117,13 @@ class Store {
     return this.decode(row);
   }
 
-  updateComponent(id, { contentText, metadata }) {
+  updateComponent(id, { contentText, metadata, syncSearch = true }) {
     const sets = [], args = [];
     if (contentText !== undefined) { sets.push('content_text = ?'); args.push(contentText); }
     if (metadata !== undefined) { sets.push('metadata = ?'); args.push(JSON.stringify(metadata)); }
     if (!sets.length) return;
     this.q(`UPDATE note_components SET ${sets.join(', ')}, updated_at = ? WHERE id = ?`).run(...args, now(), id);
-    if (contentText !== undefined) {
+    if (contentText !== undefined && syncSearch) {
       const comp = this.q('SELECT note_id, component_type FROM note_components WHERE id = ?').get(id);
       if (comp?.component_type === 'transcript') this.syncSearchIndex(comp.note_id, undefined, contentText);
     }

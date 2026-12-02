@@ -122,6 +122,84 @@ test('TranscriptionRun.finish closes Whisper and frees this.audio before calling
   assert.deepEqual(run.audio, []);
 });
 
+test('TranscriptionRun skips RAM audio buffering when loadAudio is provided and defers FTS5 sync until final save', async () => {
+  const origDiarize = speech.diarize;
+  const dir = tmp('scriptorium-opt-run-');
+  const store = new Store(path.join(dir, 'db.sqlite'));
+  const events = [];
+  try {
+    const note = store.createNote({ title: 'lecture', type: 'file' });
+    const tr = store.addComponent({ noteId: note.id, type: 'transcript', title: 'Transcript', contentText: '[]' });
+    const run = new TranscriptionRun({
+      env: {},
+      store,
+      note: { title: 'lecture', type: 'file' },
+      options: { diarize: true, speakers: 2 },
+      log: () => {},
+      loadAudio: async () => {
+        events.push('loadAudio');
+        return new Float32Array(16000).fill(0.1);
+      },
+    });
+    run.note = note;
+    run.transcript = tr;
+    run.detector = { push: () => [], flush: () => [] };
+    run.packer = { add: () => [], take: () => null };
+    run.whisper = { proc: { exitCode: 0 }, close: () => events.push('whisper.close') };
+
+    // Feed audio: must NOT accumulate in run.audio when loadAudio is set
+    await run.feed(new Float32Array(8000).fill(0.2));
+    assert.equal(run.audio.length, 0);
+
+    // Intermediate save skips FTS5 search index sync; final save syncs it
+    run.segments = [{ start: 0, end: 2000, text: '인공지능 최적화' }];
+    run.save(false);
+    assert.equal(store.listNotes({ search: '인공지능' }).length, 0);
+
+    speech.diarize = (_env, audio) => {
+      events.push(['diarize', audio.length]);
+      return [{ start: 0, end: 2000, speaker: 'SPEAKER_00' }];
+    };
+    await run.finish();
+    assert.deepEqual(events, ['whisper.close', 'loadAudio', ['diarize', 16000]]);
+    assert.equal(store.listNotes({ search: '인공지능' }).length, 1);
+
+    // Without loadAudio (--no-audio --diarize), feed buffers Int16Array and fail() still syncs FTS5
+    const note2 = store.createNote({ title: 'noaudio', type: 'recording' });
+    const tr2 = store.addComponent({ noteId: note2.id, type: 'transcript', title: 'Transcript', contentText: '[]' });
+    const run2 = new TranscriptionRun({ env: {}, store, note: { title: 'noaudio', type: 'recording' }, options: { diarize: true, speakers: 2 }, log: () => {} });
+    run2.note = note2; run2.transcript = tr2;
+    run2.detector = { push: () => [], flush: () => [] };
+    run2.packer = { add: () => [], take: () => null };
+    await run2.feed(new Float32Array([0.5, -0.5]));
+    assert.equal(run2.audio.length, 1);
+    assert.ok(run2.audio[0] instanceof Int16Array);
+    run2.segments = [{ start: 0, end: 1000, text: '비정상 종료 복구' }];
+    run2.save(false);
+    assert.equal(store.listNotes({ search: '비정상' }).length, 0);
+    await run2.fail(new Error('stopped'));
+    assert.equal(store.listNotes({ search: '비정상' }).length, 1);
+
+    // Simulate ungraceful crash after syncSearch: false: reopening Store backfills stale empty FTS row
+    const { toAltEntries } = require('../src/format');
+    const note3 = store.createNote({ title: 'crashed', type: 'recording' });
+    const tr3 = store.addComponent({ noteId: note3.id, type: 'transcript', title: 'Transcript', contentText: '[]' });
+    store.updateComponent(tr3.id, { contentText: JSON.stringify(toAltEntries([{ start: 0, end: 1000, text: '크래시 재색인' }])), syncSearch: false });
+    assert.equal(store.listNotes({ search: '재색인' }).length, 0);
+    store.close();
+    const reopened = new Store(path.join(dir, 'db.sqlite'));
+    try {
+      assert.equal(reopened.listNotes({ search: '재색인' }).length, 1);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    speech.diarize = origDiarize;
+    try { store.close(); } catch {}
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('TranscriptionRun.attachFile sets Transcript for text components and Recording for recording components', () => {
   const dir = tmp('scriptorium-attach-');
   const store = new Store(path.join(dir, 'db.sqlite'));

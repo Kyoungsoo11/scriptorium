@@ -4,7 +4,7 @@
 const fs = require('node:fs');
 const { Whisper } = require('./native');
 const speech = require('./speech');
-const { SR, SpeechDetector, ChunkPacker, mapSegments, uncoveredChunks, isDuplicate, isSparse, keepRetrySegment, assignSpeakers, concat } = speech;
+const { SR, SpeechDetector, ChunkPacker, mapSegments, uncoveredChunks, isDuplicate, isSparse, keepRetrySegment, assignSpeakers, concat, floatToInt16 } = speech;
 const { toAltEntries, render } = require('./format');
 const { RETRY_CODES } = require('./activity');
 
@@ -19,16 +19,16 @@ function waitProcessExit(proc, timeoutMs = 2000) {
 }
 
 class TranscriptionRun {
-  constructor({ env, store, note, options, log, onEvent, textPath = null }) {
+  constructor({ env, store, note, options, log, onEvent, textPath = null, loadAudio = null }) {
     Object.assign(this, {
-      env, store, noteSpec: note, options, log, onEvent: onEvent || (() => {}), textPath,
+      env, store, noteSpec: note, options, log, onEvent: onEvent || (() => {}), textPath, loadAudio,
       live: note.type === 'recording', segments: [], sent: [], audio: [], fedSamples: 0, inFlight: new Set(), lastSave: 0,
     });
   }
 
   async start() {
     const o = this.options;
-    this.whisper = new Whisper(this.env, { language: o.language || 'auto', threads: o.threads, beam: o.beam, prompt: o.prompt, useGpu: o.useGpu !== false, gpu: o.gpu });
+    this.whisper = new Whisper(this.env, { language: o.language || 'auto', threads: o.threads, beam: o.beam, prompt: o.prompt, useGpu: o.useGpu !== false, gpu: o.gpu, onStatus: this.log });
     this.log('loading speech recognizer');
     const ready = await this.whisper.start();
     if (this.error) throw this.error;
@@ -46,7 +46,7 @@ class TranscriptionRun {
   async feed(samples) {
     if (this.error) throw this.error;
     this.fedSamples += samples.length;
-    if (this.separates) this.audio.push(samples);
+    if (this.separates && !this.loadAudio) this.audio.push(floatToInt16(samples));
     for (const r of this.detector.push(samples)) for (const c of this.packer.add(r)) this.submit(c);
     while (!this.live && this.inFlight.size >= 2) { await Promise.race(this.inFlight); if (this.error) throw this.error; }
   }
@@ -98,11 +98,11 @@ class TranscriptionRun {
     this.sent.length = view.length;
   }
 
-  save(final = false) {
+  save(final = false, { syncSearch = final } = {}) {
     this.lastSave = Date.now();
     this.writeText();
     if (!this.store || !this.transcript) return;
-    this.store.updateComponent(this.transcript.id, { contentText: JSON.stringify(toAltEntries(this.publicSegments())) });
+    this.store.updateComponent(this.transcript.id, { contentText: JSON.stringify(toAltEntries(this.publicSegments())), syncSearch });
     if (final) this.store.updateNote(this.note.id, { status: 'completed' });
   }
 
@@ -143,8 +143,9 @@ class TranscriptionRun {
       if (this.error) throw this.error;
       this.log('separating speakers');
       const t0 = Date.now();
-      let fullAudio = concat(this.audio); this.audio = [];
-      const turns = speech.diarize(this.env, fullAudio, { speakers: this.options.speakers, threads: this.options.threads || 8 });
+      let fullAudio = this.loadAudio ? await this.loadAudio() : concat(this.audio);
+      this.audio = [];
+      const turns = speech.diarize(this.env, fullAudio, { speakers: this.options.speakers, threads: this.options.threads || 4 });
       fullAudio = null;
       this.segments = assignSpeakers(this.segments, turns);
       speakers = [...new Set(this.segments.map(s => s.speaker))];
@@ -164,7 +165,7 @@ class TranscriptionRun {
   abort(err = new Error('interrupted')) { clearInterval(this.liveTimer); this.error ||= err; this.whisper?.close({ force: true }); }
   async fail(err) {
     clearInterval(this.liveTimer); this.audio = [];
-    try { this.save(); if (this.textPath && !this.segments.length) fs.rmSync(this.textPath, { force: true }); if (this.store && this.note) this.store.updateNote(this.note.id, { status: 'failed' }); } catch {}
+    try { this.save(false, { syncSearch: true }); if (this.textPath && !this.segments.length) fs.rmSync(this.textPath, { force: true }); if (this.store && this.note) this.store.updateNote(this.note.id, { status: 'failed' }); } catch {}
     this.close();
     return err;
   }
