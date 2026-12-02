@@ -15,6 +15,7 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <fcntl.h>
+#include <intrin.h>
 #include <io.h>
 #include <algorithm>
 #include <array>
@@ -23,12 +24,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <deque>
 #include <map>
 #include <memory>
 #include <string>
 #include <thread>
 #include <vector>
+#include "ggml.h"
 #include "ggml-backend.h"
 #include "whisper.h"
 
@@ -341,7 +342,17 @@ struct Source {
     const char *label; bool loopback, isFloat = true, alive = false, silent = false;
     int channels = 1, bits = 32, muted = -1; ULONGLONG lastSignal = 0;
     Com<IAudioClient> client; Com<IAudioCaptureClient> cap; Com<IAudioEndpointVolume> vol;
-    std::unique_ptr<Resampler> rs; std::deque<float> q;
+    std::unique_ptr<Resampler> rs;
+    std::vector<float> q, mono, conv; size_t qHead = 0;
+
+    size_t qSize() const { return q.size() - qHead; }
+    bool qEmpty() const { return qHead >= q.size(); }
+    float qPop() { return q[qHead++]; }
+    void qCompact() {
+        if (qHead == q.size()) { q.clear(); qHead = 0; }
+        else if (qHead >= 4096 && qHead * 2 >= q.size()) { q.erase(q.begin(), q.begin() + (ptrdiff_t)qHead); qHead = 0; }
+    }
+    void qDropTo(size_t maxLen) { if (qSize() > maxLen) { qHead = q.size() - maxLen; qCompact(); } }
 
     int readMuted() { BOOL m = FALSE; return vol && SUCCEEDED(vol->GetMute(&m)) ? (m ? 1 : 0) : -1; }
     HRESULT open(IMMDevice *dev) {
@@ -370,7 +381,6 @@ struct Source {
 
     bool poll() {
         if (!alive) return true;
-        std::vector<float> mono, conv;
         for (UINT32 packet = 0, frames = 0;;) {
             BYTE *data = nullptr; DWORD fl = 0;
             if (FAILED(cap->GetNextPacketSize(&packet))) return (alive = false, false);
@@ -455,7 +465,7 @@ static int cmdCapture(const std::wstring &micArg, bool useSystem, const std::wst
     struct CloseH { HANDLE &h; ~CloseH() { if (h) CloseHandle(h); } } appGuard{appProc};
     mic.lastSignal = start; unsigned long long emitted = 0; std::vector<float> out;
     while (!*stop) {
-        Sleep(10); ULONGLONG now = GetTickCount64();
+        Sleep(25); ULONGLONG now = GetTickCount64();
         if (now - lastCheck >= 1000) {
             lastCheck = now;
             if (appProc && WaitForSingleObject(appProc, 0) == WAIT_OBJECT_0) { CloseHandle(appProc); appProc = nullptr; logj(JObj().str("event", "app-exited").str("exe", appExe).done()); }
@@ -471,15 +481,19 @@ static int cmdCapture(const std::wstring &micArg, bool useSystem, const std::wst
         }
         out.clear();
         if (useMic) {
-            out.resize(mic.q.size());
-            for (size_t i = 0; i < out.size(); i++) { float v = mic.q.front(); mic.q.pop_front(); if (useSystem && !sys.q.empty()) { v += sys.q.front(); sys.q.pop_front(); } out[i] = softLimit(v); }
+            out.resize(mic.qSize());
+            for (size_t i = 0; i < out.size(); i++) { float v = mic.qPop(); if (useSystem && !sys.qEmpty()) v += sys.qPop(); out[i] = softLimit(v); }
+            mic.qCompact();
         } else {
             ULONGLONG t = GetTickCount64();
             long long due = (long long)((t - start) * (SR / 1000)) - SR / 10 - (long long)emitted;
             if (due > SR) { due = SR; ULONGLONG expMs = (ULONGLONG)((emitted + (unsigned long long)due + SR / 10) / (SR / 1000)); start = t >= expMs ? t - expMs : 0; }
-            for (long long i = 0; i < due; i++) { float v = sys.q.empty() ? 0.f : sys.q.front(); if (!sys.q.empty()) sys.q.pop_front(); out.push_back(softLimit(v)); }
+            if (due > 0) {
+                out.resize((size_t)due);
+                for (long long i = 0; i < due; i++) out[(size_t)i] = softLimit(sys.qEmpty() ? 0.f : sys.qPop());
+            }
         }
-        while (sys.q.size() > (size_t)SR / 2) sys.q.pop_front();
+        sys.qDropTo((size_t)SR / 2); sys.qCompact();
         emitted += out.size(); writeSamples(out.data(), out.size());
     }
     if (mic.alive) mic.client->Stop(); if (sys.alive) sys.client->Stop();
@@ -491,13 +505,253 @@ static int cmdCapture(const std::wstring &micArg, bool useSystem, const std::wst
 
 static bool readExact(void *dst, size_t n) { for (char *p = (char *)dst; n > 0;) { size_t r = fread(p, 1, n, stdin); if (!r) return false; p += r; n -= r; } return true; }
 
-static int cmdWhisper(const std::wstring &model, const std::string &lang, int threads, int beam, const std::string &prompt, bool useGpu, int gpu, bool verbose) {
+static bool cpuHasAvx2() {
+    int r[4]{}; __cpuid(r, 0); if (r[0] < 7) return false;
+    __cpuid(r, 1); if ((r[2] & (1 << 27)) == 0) return false;
+    if ((_xgetbv(0) & 6) != 6) return false;
+    __cpuidex(r, 7, 0); return (r[1] & (1 << 5)) != 0;
+}
+
+static bool hasGpuDevice(int gpu) {
+    if (gpu < 0) return false;
+    int found = 0;
+    for (size_t i = 0, n = ggml_backend_dev_count(); i < n; i++) {
+        auto t = ggml_backend_dev_type(ggml_backend_dev_get(i));
+        if (t == GGML_BACKEND_DEVICE_TYPE_GPU || t == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            if (found == gpu) return true;
+            found++;
+        }
+    }
+    return false;
+}
+
+static bool canOptimizeHeader(const int32_t hp[11]) {
+    int32_t nAudioState = hp[2], nTextState = hp[6];
+    if (nAudioState <= 0 || nAudioState % 256 != 0 || nTextState <= 0 || nTextState % 256 != 0) return false;
+    switch (hp[10] % GGML_QNT_VERSION_FACTOR) {
+        case GGML_FTYPE_MOSTLY_F16:
+        case GGML_FTYPE_MOSTLY_Q8_0:
+        case GGML_FTYPE_MOSTLY_Q5_0:
+        case GGML_FTYPE_MOSTLY_Q5_1:
+        case GGML_FTYPE_MOSTLY_Q5_K:
+        case GGML_FTYPE_MOSTLY_Q6_K:
+        case GGML_FTYPE_MOSTLY_BF16:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void cleanStaleCacheTemps(const std::wstring &cacheDir) {
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW(app::joinPath(cacheDir, L"*.q4_k.bin.*.tmp").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::wstring name = fd.cFileName;
+        size_t p = name.rfind(L".q4_k.bin."), dot = name.rfind(L".tmp");
+        if (p == std::wstring::npos || dot == std::wstring::npos || dot <= p + 10) continue;
+        std::wstring pidStr = name.substr(p + 10, dot - (p + 10));
+        wchar_t *end = nullptr;
+        unsigned long pid = wcstoul(pidStr.c_str(), &end, 10);
+        if (end && *end == L'\0' && pid > 0 && !app::processAlive((DWORD)pid))
+            DeleteFileW(app::joinPath(cacheDir, name).c_str());
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+static std::wstring modelStem(const std::wstring &p) {
+    std::wstring n = app::fileName(p);
+    size_t dot = n.find_last_of(L'.');
+    return dot == std::wstring::npos ? n : n.substr(0, dot);
+}
+
+static std::wstring cacheHash(const std::wstring &s) {
+    unsigned long long h = 1469598103934665603ULL;
+    for (wchar_t c : s) { h ^= (unsigned long long)c; h *= 1099511628211ULL; }
+    wchar_t b[17]; swprintf_s(b, L"%016llx", h); return b;
+}
+
+static bool convertModelToQ4K(const std::wstring &srcPath, const std::wstring &dstPath) {
+    FILE *fin = _wfopen(srcPath.c_str(), L"rb");
+    if (!fin) return false;
+    struct CloseF { FILE *f = nullptr; ~CloseF() { if (f) fclose(f); } } inGuard{fin};
+
+    uint32_t magic = 0; int32_t hp[11]{};
+    if (fread(&magic, 4, 1, fin) != 1 || magic != GGML_FILE_MAGIC || fread(hp, 4, 11, fin) != 11) return false;
+    if (!canOptimizeHeader(hp)) return false;
+
+    std::wstring tmpPath = dstPath + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+    FILE *fout = _wfopen(tmpPath.c_str(), L"wb");
+    if (!fout) return false;
+    auto cleanup = [&] { if (fout) { fclose(fout); fout = nullptr; } DeleteFileW(tmpPath.c_str()); return false; };
+
+    int32_t outHp[11]; memcpy(outHp, hp, sizeof outHp);
+    outHp[10] = GGML_QNT_VERSION * GGML_QNT_VERSION_FACTOR + GGML_FTYPE_MOSTLY_Q4_K;
+    if (fwrite(&magic, 4, 1, fout) != 1 || fwrite(outHp, 4, 11, fout) != 11) return cleanup();
+
+    auto copyBlob = [&](size_t bytes) {
+        std::vector<char> b(std::min<size_t>(bytes, 1 << 20));
+        while (bytes > 0) {
+            size_t k = std::min(bytes, b.size());
+            if (fread(b.data(), 1, k, fin) != k || fwrite(b.data(), 1, k, fout) != k) return false;
+            bytes -= k;
+        }
+        return true;
+    };
+
+    int32_t nMel = 0, nFft = 0, nVocab = 0;
+    if (fread(&nMel, 4, 1, fin) != 1 || fread(&nFft, 4, 1, fin) != 1 || nMel <= 0 || nFft <= 0) return cleanup();
+    if (fwrite(&nMel, 4, 1, fout) != 1 || fwrite(&nFft, 4, 1, fout) != 1 || !copyBlob((size_t)nMel * nFft * sizeof(float))) return cleanup();
+    if (fread(&nVocab, 4, 1, fin) != 1 || nVocab <= 0 || fwrite(&nVocab, 4, 1, fout) != 1) return cleanup();
+    for (int i = 0; i < nVocab; i++) {
+        uint32_t len = 0;
+        if (fread(&len, 4, 1, fin) != 1 || len > 4096 || fwrite(&len, 4, 1, fout) != 1 || !copyBlob(len)) return cleanup();
+    }
+
+    // Initialize ggml FP16 and Q4_K tables once on the main thread before parallel row quantization.
+    if (ggml_context *tctx = ggml_init({0, nullptr, false})) ggml_free(tctx);
+    ggml_quantize_init(GGML_TYPE_Q4_K);
+    struct QFree { ~QFree() { ggml_quantize_free(); } } qGuard;
+
+    const int nWorkers = (int)std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+    std::vector<char> raw, dst;
+    size_t nTensors = 0;
+    for (;;) {
+        uint8_t ndBuf[4]; size_t nr = fread(ndBuf, 1, 4, fin);
+        if (nr == 0) { if (ferror(fin) || !feof(fin) || nTensors == 0) return cleanup(); break; }
+        if (nr != 4) return cleanup();
+        int32_t nd = 0, len = 0, tt = 0; memcpy(&nd, ndBuf, 4);
+        if (fread(&len, 4, 1, fin) != 1 || fread(&tt, 4, 1, fin) != 1 || nd < 1 || nd > 4 || len <= 0 || len > 512 || tt < 0 || tt >= GGML_TYPE_COUNT) return cleanup();
+        int32_t ne[4]{1, 1, 1, 1}; int64_t nelem = 1;
+        for (int i = 0; i < nd; i++) { if (fread(&ne[i], 4, 1, fin) != 1 || ne[i] <= 0) return cleanup(); nelem *= ne[i]; }
+        std::string name((size_t)len, '\0');
+        if (fread(name.data(), 1, (size_t)len, fin) != (size_t)len) return cleanup();
+
+        ggml_type srcType = (ggml_type)tt;
+        size_t blck = (size_t)ggml_blck_size(srcType), tsz = ggml_type_size(srcType);
+        if (!blck || (size_t)nelem % blck != 0) return cleanup();
+        size_t inBytes = ((size_t)nelem / blck) * tsz;
+        raw.resize(inBytes);
+        if (fread(raw.data(), 1, inBytes, fin) != inBytes) return cleanup();
+
+        const ggml_type_traits *traits = ggml_get_type_traits(srcType);
+        bool wantQ4K = (nd == 2) && (ne[0] % 256 == 0) && name != "encoder.positional_embedding" && name != "decoder.positional_embedding" &&
+                       srcType != GGML_TYPE_Q4_K && (srcType == GGML_TYPE_F32 || (traits && traits->to_float));
+        if (!wantQ4K) {
+            if (fwrite(&nd, 4, 1, fout) != 1 || fwrite(&len, 4, 1, fout) != 1 || fwrite(&tt, 4, 1, fout) != 1 ||
+                fwrite(ne, 4, (size_t)nd, fout) != (size_t)nd || fwrite(name.data(), 1, (size_t)len, fout) != (size_t)len ||
+                fwrite(raw.data(), 1, inBytes, fout) != inBytes) return cleanup();
+            nTensors++;
+            continue;
+        }
+
+        const int64_t ncols = ne[0], nrows = ne[1];
+        const size_t srcRowBytes = ggml_row_size(srcType, ncols), dstRowBytes = ggml_row_size(GGML_TYPE_Q4_K, ncols);
+        dst.resize((size_t)nrows * dstRowBytes);
+        int nt = (int)std::min<int64_t>(nWorkers, std::max<int64_t>(1, nrows / 64));
+        auto work = [&](int64_t r0, int64_t r1) {
+            constexpr int64_t kBatch = 32;
+            std::vector<float> batchBuf(srcType == GGML_TYPE_F32 ? 0 : (size_t)(std::min(kBatch, r1 - r0) * ncols));
+            for (int64_t r = r0; r < r1; r += kBatch) {
+                int64_t cnt = std::min(kBatch, r1 - r);
+                char *dp = dst.data() + (size_t)r * dstRowBytes;
+                const float *fp = nullptr;
+                if (srcType == GGML_TYPE_F32) {
+                    fp = (const float *)(raw.data() + (size_t)r * srcRowBytes);
+                } else {
+                    for (int64_t i = 0; i < cnt; i++)
+                        traits->to_float(raw.data() + (size_t)(r + i) * srcRowBytes, batchBuf.data() + (size_t)(i * ncols), ncols);
+                    fp = batchBuf.data();
+                }
+                ggml_quantize_chunk(GGML_TYPE_Q4_K, fp, dp, 0, cnt, ncols, nullptr);
+            }
+        };
+        if (nt <= 1) work(0, nrows);
+        else {
+            std::vector<std::thread> pool; pool.reserve((size_t)nt - 1);
+            struct JoinAll { std::vector<std::thread> &v; ~JoinAll() { for (auto &th : v) if (th.joinable()) th.join(); } } joiner{pool};
+            int64_t chunk = (nrows + nt - 1) / nt;
+            for (int t = 1; t < nt; t++) {
+                int64_t r0 = t * chunk, r1 = std::min(nrows, r0 + chunk);
+                if (r0 < r1) pool.emplace_back(work, r0, r1);
+            }
+            work(0, std::min(nrows, chunk));
+        }
+
+        int32_t outTt = (int32_t)GGML_TYPE_Q4_K;
+        if (fwrite(&nd, 4, 1, fout) != 1 || fwrite(&len, 4, 1, fout) != 1 || fwrite(&outTt, 4, 1, fout) != 1 ||
+            fwrite(ne, 4, (size_t)nd, fout) != (size_t)nd || fwrite(name.data(), 1, (size_t)len, fout) != (size_t)len ||
+            fwrite(dst.data(), 1, dst.size(), fout) != dst.size()) return cleanup();
+        nTensors++;
+    }
+
+    bool ok = fflush(fout) == 0 && !ferror(fout);
+    fclose(fout); fout = nullptr;
+    if (!ok) return cleanup();
+    if (!MoveFileExW(tmpPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmpPath.c_str());
+        return app::fileExists(dstPath);
+    }
+    return true;
+}
+
+static std::wstring maybeOptimizeModel(const std::wstring &model, const std::wstring &cacheDir, bool useGpu, int gpu) {
+    if (cacheDir.empty() || !cpuHasAvx2() || (useGpu && hasGpuDevice(gpu))) return model;
+    if (app::dirExists(cacheDir)) cleanStaleCacheTemps(cacheDir);
+    WIN32_FILE_ATTRIBUTE_DATA st{};
+    if (!GetFileAttributesExW(model.c_str(), GetFileExInfoStandard, &st)) return model;
+    FILE *f = _wfopen(model.c_str(), L"rb");
+    if (!f) return model;
+    uint32_t magic = 0; int32_t hp[11]{};
+    bool valid = fread(&magic, 4, 1, f) == 1 && magic == GGML_FILE_MAGIC && fread(hp, 4, 11, f) == 11;
+    fclose(f);
+    if (!valid || !canOptimizeHeader(hp)) return model;
+
+    std::wstring stem = modelStem(model);
+    std::wstring key = app::lowerText(app::fullPath(model)) + L"|" + std::to_wstring(((uint64_t)st.nFileSizeHigh << 32) | st.nFileSizeLow) +
+                       L"|" + std::to_wstring(((uint64_t)st.ftLastWriteTime.dwHighDateTime << 32) | st.ftLastWriteTime.dwLowDateTime);
+    std::wstring cached = app::joinPath(cacheDir, stem + L"-" + cacheHash(key) + L".q4_k.bin");
+    if (app::fileExists(cached)) return cached;
+
+    app::makeDirs(cacheDir);
+    logj(JObj().str("event", "optimizing").done());
+    if (!convertModelToQ4K(model, cached)) return model;
+
+    // Remove older cached versions of the same model stem.
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW(app::joinPath(cacheDir, stem + L"-*.q4_k.bin").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        std::wstring keep = app::lowerText(app::fileName(cached));
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && app::lowerText(fd.cFileName) != keep)
+                DeleteFileW(app::joinPath(cacheDir, fd.cFileName).c_str());
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    return cached;
+}
+
+static int cmdWhisper(const std::wstring &model, const std::string &lang, int threads, int beam, const std::string &prompt, bool useGpu, int gpu, bool verbose, const std::wstring &cacheDir) {
     if (!verbose) whisper_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
     ggml_backend_load_all_from_path(utf8(app::parentDir(app::exePath())).c_str());
-    FILE *f = _wfopen(model.c_str(), L"rb"); if (!f) return fail("cannot open model " + utf8(model));
-    whisper_model_loader loader{f, [](void *c, void *o, size_t n) { return fread(o, 1, n, (FILE *)c); }, [](void *c) { return feof((FILE *)c) != 0; }, [](void *c) { fclose((FILE *)c); }};
-    whisper_context_params cp = whisper_context_default_params(); cp.use_gpu = cp.flash_attn = useGpu; cp.gpu_device = gpu;
-    whisper_context *ctx = whisper_init_with_params(&loader, cp); if (!ctx) return fail("cannot load model " + utf8(model));
+    std::wstring loadPath = maybeOptimizeModel(model, cacheDir, useGpu, gpu);
+    whisper_context_params cp = whisper_context_default_params(); cp.use_gpu = useGpu; cp.flash_attn = true; cp.gpu_device = gpu;
+    auto openCtx = [&](const std::wstring &path, bool *opened) -> whisper_context * {
+        FILE *f = _wfopen(path.c_str(), L"rb");
+        if (opened) *opened = f != nullptr;
+        if (!f) return nullptr;
+        whisper_model_loader loader{f, [](void *c, void *o, size_t n) { return fread(o, 1, n, (FILE *)c); }, [](void *c) { return feof((FILE *)c) != 0; }, [](void *c) { fclose((FILE *)c); }};
+        return whisper_init_with_params(&loader, cp);
+    };
+    bool opened = false;
+    whisper_context *ctx = openCtx(loadPath, &opened);
+    if (!ctx && loadPath != model) {
+        DeleteFileW(loadPath.c_str());
+        loadPath = model;
+        ctx = openCtx(model, &opened);
+    }
+    if (!ctx) return fail((opened ? "cannot load model " : "cannot open model ") + utf8(loadPath));
     const char *sysInfo = whisper_print_system_info();
     logj(JObj().str("event", "ready").flag("multilingual", whisper_is_multilingual(ctx)).str("system", sysInfo ? sysInfo : "").done());
 
@@ -508,6 +762,7 @@ static int cmdWhisper(const std::wstring &model, const std::string &lang, int th
         pcm.resize((size_t)n); if (!readExact(pcm.data(), (size_t)n * sizeof(float))) break;
         std::string useLang = reqLang[0] ? reqLang : lang;
         whisper_full_params p = whisper_full_default_params(beam > 1 ? WHISPER_SAMPLING_BEAM_SEARCH : WHISPER_SAMPLING_GREEDY);
+        p.greedy.best_of = std::max(1, beam);
         if (beam > 1) p.beam_search.beam_size = beam;
         p.n_threads = threads; p.language = useLang.c_str(); p.translate = false; p.no_context = true;
         p.print_progress = p.print_realtime = p.print_special = p.print_timestamps = false; p.suppress_nst = p.token_timestamps = true;
@@ -557,9 +812,9 @@ int wmain(int argc, wchar_t **argv) {
     }
     if (cmd == L"whisper") {
         std::wstring model = opt(L"--model", L""); if (model.empty()) return fail("whisper needs --model");
-        int defT = (int)std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
-        return cmdWhisper(model, utf8(opt(L"--lang", L"auto")), _wtoi(opt(L"--threads", std::to_wstring(defT)).c_str()), _wtoi(opt(L"--beam", L"5").c_str()),
-                          utf8(opt(L"--prompt", L"")), !flag(L"--no-gpu"), _wtoi(opt(L"--gpu", L"0").c_str()), flag(L"--verbose"));
+        int defT = (int)std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u);
+        return cmdWhisper(model, utf8(opt(L"--lang", L"auto")), _wtoi(opt(L"--threads", std::to_wstring(defT)).c_str()), _wtoi(opt(L"--beam", L"1").c_str()),
+                          utf8(opt(L"--prompt", L"")), !flag(L"--no-gpu"), _wtoi(opt(L"--gpu", L"0").c_str()), flag(L"--verbose"), opt(L"--cache-dir", L""));
     }
     return fail("unknown command");
 }

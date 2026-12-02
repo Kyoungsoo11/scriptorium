@@ -14,12 +14,18 @@ const MODEL_FILES = {
   segmentation: 'pyannote-segmentation-3.0.onnx',
   embedding: '3dspeaker_eres2net_base_16k.onnx',
 };
+const WHISPER_FAST_MODEL = 'ggml-large-v3-turbo-q4_k.bin';
 
 function nativeDir(opts) {
   if (opts.native || process.env.SCRIPTORIUM_NATIVE) return path.resolve(opts.native || process.env.SCRIPTORIUM_NATIVE);
   if (PACKAGED) return path.join(ROOT, 'native');
   const builds = (opts.backend === 'cpu' ? ['cpu', 'vulkan'] : ['vulkan', 'cpu']).map(m => path.join(ROOT, 'build', `whisper-${m}`, 'bin'));
   return builds.find(d => fs.existsSync(path.join(d, 'scriptorium-core.exe'))) || builds[0];
+}
+
+function defaultWhisperModel(modelsDir) {
+  const fast = path.join(modelsDir, WHISPER_FAST_MODEL);
+  return fs.existsSync(fast) ? fast : path.join(modelsDir, MODEL_FILES.whisper);
 }
 
 function resolveEnv(opts = {}) {
@@ -30,9 +36,9 @@ function resolveEnv(opts = {}) {
     : PACKAGED ? path.join(ROOT, 'Scriptorium.exe') : path.join(ROOT, 'build', 'app', 'Scriptorium.exe');
   return {
     dataDir, dbPath: path.join(dataDir, 'scriptorium.db'), recordingsDir: path.join(dataDir, 'recordings'),
-    runDir: path.join(dataDir, 'run'), nativeDir: native, coreExe: path.join(native, 'scriptorium-core.exe'),
+    runDir: path.join(dataDir, 'run'), cacheDir: path.join(dataDir, 'cache'), nativeDir: native, coreExe: path.join(native, 'scriptorium-core.exe'),
     appExe, gpuBuild: fs.existsSync(path.join(native, 'ggml-vulkan.dll')), modelsDir,
-    whisperModel: opts['whisper-model'] ? path.resolve(opts['whisper-model']) : path.join(modelsDir, MODEL_FILES.whisper),
+    whisperModel: opts['whisper-model'] ? path.resolve(opts['whisper-model']) : defaultWhisperModel(modelsDir),
     vadModel: path.join(modelsDir, MODEL_FILES.vad), segmentationModel: path.join(modelsDir, MODEL_FILES.segmentation),
     embeddingModel: path.join(modelsDir, MODEL_FILES.embedding),
   };
@@ -44,4 +50,4 @@ function checkRequired(env, { diarize = false, speakers } = {}) {
   return req.map(([name, file]) => ({ name, path: file, ok: fs.existsSync(file) }));
 }
 
-module.exports = { resolveEnv, checkRequired, MODEL_FILES };
+module.exports = { resolveEnv, checkRequired, MODEL_FILES, WHISPER_FAST_MODEL };

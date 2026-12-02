@@ -38,12 +38,20 @@ const vsOut = fs.existsSync(vswhere) ? spawnSync(vswhere, ['-latest', '-products
 const vsPath = vsOut?.status === 0 && vsOut.stdout.trim() && fs.existsSync(vsOut.stdout.trim()) ? vsOut.stdout.trim() : 'C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools';
 const redistRoot = path.join(vsPath, 'VC', 'Redist', 'MSVC');
 const redistVer = fs.readdirSync(need(redistRoot)).filter(v => /^\d+\.\d+\.\d+$/.test(v) && fs.existsSync(path.join(redistRoot, v, 'x64', 'Microsoft.VC143.CRT'))).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).pop();
-for (const dest of [path.join(OUT, 'native'), path.join(OUT, 'app', 'node_modules', 'sherpa-onnx-win-x64')]) {
-  for (const d of ['Microsoft.VC143.CRT', 'Microsoft.VC143.OpenMP']) for (const f of fs.readdirSync(need(path.join(redistRoot, redistVer, 'x64', d)))) copy(path.join(redistRoot, redistVer, 'x64', d, f), path.join(dest, f));
+for (const [dest, dirs] of [
+  [path.join(OUT, 'native'), ['Microsoft.VC143.CRT']],
+  [path.join(OUT, 'app', 'node_modules', 'sherpa-onnx-win-x64'), ['Microsoft.VC143.CRT', 'Microsoft.VC143.OpenMP']],
+]) {
+  for (const d of dirs) for (const f of fs.readdirSync(need(path.join(redistRoot, redistVer, 'x64', d)))) copy(path.join(redistRoot, redistVer, 'x64', d, f), path.join(dest, f));
 }
 console.log(`VC++ runtime ${redistVer} bundled`);
 
-for (const f of Object.values(require(path.join(ROOT, 'src', 'env.js')).MODEL_FILES)) copy(need(path.join(ROOT, 'models', f)), path.join(OUT, 'models', f));
+const { MODEL_FILES, WHISPER_FAST_MODEL } = require(path.join(ROOT, 'src', 'env.js'));
+const fastWhisper = path.join(ROOT, 'models', WHISPER_FAST_MODEL);
+for (const [key, f] of Object.entries(MODEL_FILES)) {
+  const src = key === 'whisper' && fs.existsSync(fastWhisper) ? fastWhisper : need(path.join(ROOT, 'models', f));
+  copy(src, path.join(OUT, 'models', path.basename(src)));
+}
 fs.writeFileSync(path.join(OUT, 'scriptorium.cmd'), '@echo off\r\n"%~dp0runtime\\node.exe" "%~dp0app\\bin\\scriptorium.js" %*\r\n');
 for (const f of ['README.md', 'LICENSE']) copy(path.join(ROOT, f), path.join(OUT, f));
 const L = path.join(OUT, 'LICENSES');

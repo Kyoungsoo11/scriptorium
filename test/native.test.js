@@ -205,6 +205,89 @@ test('scriptorium-core.exe handles decode errors and process-loopback capture cl
   }
 });
 
+test('Whisper forwards --cache-dir and reports optimizing status event', async () => {
+  const statuses = [];
+  const childScript = `
+    process.stderr.write(JSON.stringify({ event: 'optimizing' }) + '\\n');
+    process.stderr.write(JSON.stringify({ event: 'ready', system: 'CPU' }) + '\\n');
+  `;
+  await withFakeCoreSpawn(childScript, async () => {
+    const w = new Whisper({ coreExe: 'fake', whisperModel: 'm.bin', cacheDir: 'C:\\cache' }, { onStatus: m => statuses.push(m) });
+    assert.ok(w.args.includes('--cache-dir'));
+    assert.ok(w.args.includes('C:\\cache'));
+    await w.start();
+    w.close();
+  });
+  assert.deepEqual(statuses, ['optimizing speech model for CPU (one-time)']);
+});
+
+test('scriptorium-core.exe cache guardrails skip ineligible models, clean stale temps, and fall back on unloadable cache', t => {
+  const core = resolveEnv().coreExe;
+  if (!fs.existsSync(core)) {
+    t.skip('scriptorium-core.exe not built');
+    return;
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptorium-cache-guard-'));
+  const cacheDir = path.join(dir, 'cache');
+  fs.mkdirSync(cacheDir);
+  const makeGgml = (name, { nState, ftype, withTensor = false }) => {
+    const hdr = Buffer.alloc(48);
+    hdr.writeUInt32LE(0x67676d6c, 0); // GGML_FILE_MAGIC
+    const hp = [51865, 64, nState, 4, 1, 16, nState, 4, 1, 80, ftype];
+    hp.forEach((v, i) => hdr.writeInt32LE(v, 4 + i * 4));
+    const parts = [hdr];
+    if (withTensor) {
+      // Minimal filters (1x1 float), vocab (1 token "a"), and 1 Q5_0 2D tensor [256, 1] with unknown name "w"
+      const meta = Buffer.alloc(21);
+      meta.writeInt32LE(1, 0); meta.writeInt32LE(1, 4); meta.writeFloatLE(0, 8);
+      meta.writeInt32LE(1, 12); meta.writeUInt32LE(1, 16); meta.write('a', 20);
+      const tHdr = Buffer.alloc(21);
+      tHdr.writeInt32LE(2, 0); tHdr.writeInt32LE(1, 4); tHdr.writeInt32LE(6, 8); // nd=2, len=1, GGML_TYPE_Q5_0=6
+      tHdr.writeInt32LE(256, 12); tHdr.writeInt32LE(1, 16); tHdr.write('w', 20);
+      parts.push(meta, tHdr, Buffer.alloc((256 / 32) * 22));
+    }
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, Buffer.concat(parts));
+    return file;
+  };
+  const runCore = model => childProcess.spawnSync(core, ['whisper', '--model', model, '--cache-dir', cacheDir, '--no-gpu'], {
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  try {
+    // Stale dead-PID temp file in cacheDir must be cleaned up automatically
+    const staleTmp = path.join(cacheDir, 'old-0123456789abcdef.q4_k.bin.99999999.tmp');
+    fs.writeFileSync(staleTmp, 'partial');
+
+    // Non-256-aligned model (e.g. tiny: n_audio_state=384) must skip Q4_K conversion and load cleanly
+    const tiny = makeGgml('tiny.bin', { nState: 384, ftype: 2008 });
+    const rTiny = runCore(tiny);
+    assert.equal(rTiny.status, 0, rTiny.stderr);
+    assert.match(rTiny.stderr, /"event":"ready"/);
+    assert.doesNotMatch(rTiny.stderr, /"event":"optimizing"/);
+    assert.equal(fs.existsSync(staleTmp), false, 'dead-PID stale .tmp should be removed');
+    assert.deepEqual(fs.readdirSync(cacheDir), []);
+
+    // ALL_F32 model (ftype=0) must skip Q4_K conversion (3D conv weights are F32, not F16) and load cleanly
+    const allF32 = makeGgml('f32.bin', { nState: 256, ftype: 0 });
+    const rF32 = runCore(allF32);
+    assert.equal(rF32.status, 0, rF32.stderr);
+    assert.match(rF32.stderr, /"event":"ready"/);
+    assert.doesNotMatch(rF32.stderr, /"event":"optimizing"/);
+    assert.deepEqual(fs.readdirSync(cacheDir), []);
+
+    // Eligible 256-aligned Q5_0 model converts on AVX2 CPUs, and if cached load fails, deletes cache & falls back to original path
+    const mini = makeGgml('mini.bin', { nState: 256, ftype: 2008, withTensor: true });
+    const rMini = runCore(mini);
+    assert.equal(rMini.status, 1, rMini.stderr);
+    if (/AVX2 = 1/.test(rTiny.stderr)) assert.match(rMini.stderr, /"event":"optimizing"/);
+    assert.match(rMini.stderr, /cannot load model .*mini\.bin/);
+    assert.deepEqual(fs.readdirSync(cacheDir), [], 'unloadable cached file and temps must not remain');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('Capture builds expected core args for outputDevice and app', () => {
   const c1 = new Capture({ coreExe: 'core' }, { mic: 'default', system: true, outputDevice: '{dev-1}' });
   assert.deepEqual(c1.args, ['capture', '--mic', 'default', '--output-device', '{dev-1}']);

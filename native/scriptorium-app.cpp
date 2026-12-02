@@ -86,7 +86,7 @@ struct App {
     HINSTANCE inst = nullptr; HWND wnd = nullptr, runningHeader = nullptr, emptyLabel = nullptr, lastFocus = nullptr;
     Paths paths; bool resident = false, exitWhenIdle = false, probe = false, trayAdded = false, firstPoll = true, modal = false, darkMode = false;
     std::wstring probeFile, tip = L"Scriptorium", rowsShape = L"\x1", dataDirArg, lastNoticePath;
-    UINT taskbarCreated = 0, showMessage = 0, quitMessage = 0, trayIconDpi = 0, fontDpi = 0;
+    UINT taskbarCreated = 0, showMessage = 0, quitMessage = 0, trayIconDpi = 0, fontDpi = 0, pollIntervalMs = 0;
     TrayState trayState = TrayState::Idle; HICON trayIcons[3] = {}; HFONT font = nullptr, boldFont = nullptr; HBRUSH darkBgBrush = nullptr, darkEditBrush = nullptr;
     ULONGLONG idleSince = 0; int scrollY = 0, contentH = 0, viewH = 0;
     std::vector<Activity> activities; std::set<std::wstring> warned; std::vector<std::wstring> menuStopKeys; std::vector<Row> rows;
@@ -371,7 +371,7 @@ void showWindow() {
         SetWindowPos(g.wnd, nullptr, mi.rcWork.right - (wr.right - wr.left) - m, mi.rcWork.bottom - (wr.bottom - wr.top) - m, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         requestLists();
     }
-    ShowWindow(g.wnd, SW_SHOW); if (IsIconic(g.wnd)) ShowWindow(g.wnd, SW_RESTORE); SetForegroundWindow(g.wnd); g.idleSince = 0;
+    ShowWindow(g.wnd, SW_SHOW); if (IsIconic(g.wnd)) ShowWindow(g.wnd, SW_RESTORE); SetForegroundWindow(g.wnd); g.idleSince = 0; poll();
 }
 
 void openFolder(const std::wstring &dir) { makeDirs(dir); ShellExecuteW(g.wnd, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
@@ -745,6 +745,8 @@ void poll() {
     setTray(rec ? TrayState::Recording : busy() ? TrayState::Working : TrayState::Idle, tip);
     refreshRows();
     bool inUse = form.starting || form.transcribing || form.cleaning || g.modal || IsWindowVisible(g.wnd);
+    UINT wantPoll = (busy() || inUse) ? 1000 : 3000;
+    if (!g.probe && wantPoll != g.pollIntervalMs) { g.pollIntervalMs = wantPoll; SetTimer(g.wnd, TIMER_POLL, wantPoll, nullptr); }
     if ((g.resident && !g.exitWhenIdle) || g.probe || busy() || inUse) g.idleSince = 0;
     else if (!g.idleSince) g.idleSince = GetTickCount64();
     else if (GetTickCount64() - g.idleSince >= kIdleExitMs) DestroyWindow(g.wnd);
@@ -1014,8 +1016,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (!g.probe) { makeDirs(g.paths.runDir); writeFileAtomic(appFilePath(), JObj().num("pid", GetCurrentProcessId()).done() + "\n"); }
     loadSettings(); applyTheme(); createForm(); applyTheme(); poll();
     if (!g.probe) requestLists();
-    SetTimer(g.wnd, TIMER_POLL, 1000, nullptr);
-    if (g.probe) SetTimer(g.wnd, TIMER_PROBE, 3000, nullptr); else if (g.resident && !trayOnly) showWindow();
+    if (g.probe) { SetTimer(g.wnd, TIMER_POLL, 1000, nullptr); SetTimer(g.wnd, TIMER_PROBE, 3000, nullptr); }
+    else if (g.resident && !trayOnly) showWindow();
 
     for (MSG m; GetMessageW(&m, nullptr, 0, 0) > 0;) if (!IsDialogMessageW(g.wnd, &m)) { TranslateMessage(&m); DispatchMessageW(&m); }
     for (HICON i : g.trayIcons) if (i) DestroyIcon(i);

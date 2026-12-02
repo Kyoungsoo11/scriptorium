@@ -48,7 +48,7 @@ jobs:
           path: |
             vendor/whisper.cpp
             build/whisper-cpu
-          key: whisper-v1.9.5-cpu-${{ runner.os }}
+          key: whisper-v1.9.5-cpu-${{ runner.os }}-${{ hashFiles('scripts/build-whisper.cmd', 'scripts/patch-whisper.js') }}
 
       - name: Checkout whisper.cpp
         if: steps.whisper-cache.outputs.cache-hit != 'true'
@@ -63,5 +63,5 @@ jobs:
         shell: cmd
         run: scripts\build-core.cmd cpu
 
-      - name: Run native resampler test
-        run: node --test --test-name-pattern="resampler" test/native.test.js
+      - name: Run native core tests
+        run: node --test --test-name-pattern="resampler|cache guardrails" test/native.test.js

@@ -4,13 +4,19 @@
 const childProcess = require('node:child_process');
 const { EventEmitter } = require('node:events');
 
+const EMPTY_BUF = Buffer.alloc(0);
+
 class FloatStream {
-  constructor() { this.rest = Buffer.alloc(0); }
+  constructor() { this.rest = EMPTY_BUF; }
   push(chunk) {
+    if (!this.rest.length && chunk.length >= 4 && (chunk.length & 3) === 0 && (chunk.byteOffset & 3) === 0) {
+      return new Float32Array(chunk.buffer, chunk.byteOffset, chunk.length / 4);
+    }
     const buf = this.rest.length ? Buffer.concat([this.rest, chunk]) : chunk;
-    const usable = buf.length - (buf.length % 4);
-    this.rest = Buffer.from(buf.subarray(usable));
+    const usable = buf.length - (buf.length & 3);
+    this.rest = usable === buf.length ? EMPTY_BUF : Buffer.from(buf.subarray(usable));
     if (!usable) return null;
+    if ((buf.byteOffset & 3) === 0) return new Float32Array(buf.buffer, buf.byteOffset, usable / 4);
     const own = Buffer.from(buf.subarray(0, usable));
     return new Float32Array(own.buffer, own.byteOffset, usable / 4);
   }
@@ -103,14 +109,15 @@ class Capture extends EventEmitter {
 }
 
 class Whisper {
-  constructor(env, { language = 'auto', threads, beam, prompt, gpu, useGpu = true, verbose = false }) {
+  constructor(env, { language = 'auto', threads, beam, prompt, gpu, useGpu = true, verbose = false, onStatus } = {}) {
     const args = [
       'whisper', '--model', env.whisperModel, '--lang', language,
+      ...(env.cacheDir ? ['--cache-dir', env.cacheDir] : []),
       ...(threads ? ['--threads', String(threads)] : []), ...(beam ? ['--beam', String(beam)] : []),
       ...(prompt ? ['--prompt', prompt] : []), ...(!useGpu ? ['--no-gpu'] : []),
       ...(gpu !== undefined ? ['--gpu', String(gpu)] : []), ...(verbose ? ['--verbose'] : []),
     ];
-    Object.assign(this, { env, args, pending: new Map(), nextId: 1, closed: false, exitError: null });
+    Object.assign(this, { env, args, onStatus, pending: new Map(), nextId: 1, closed: false, exitError: null });
   }
   start() {
     return new Promise((resolve, reject) => {
@@ -124,7 +131,11 @@ class Whisper {
         for (const job of this.pending.values()) job.reject(this.exitError);
         this.pending.clear();
       };
-      jsonLines(this.proc.stderr, m => { if (m.event === 'ready') { ready = true; this.system = m.system; resolve(m); } else if (m.error) lastError = m.error; });
+      jsonLines(this.proc.stderr, m => {
+        if (m.event === 'ready') { ready = true; this.system = m.system; resolve(m); }
+        else if (m.event === 'optimizing') this.onStatus?.('optimizing speech model for CPU (one-time)');
+        else if (m.error) lastError = m.error;
+      });
       jsonLines(this.proc.stdout, m => {
         const job = this.pending.get(m.id);
         if (!job) return;
