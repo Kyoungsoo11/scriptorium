@@ -19,9 +19,9 @@ const CLI = path.join(__dirname, '..', 'bin', 'scriptorium.js');
 const DEFAULT_TEXT_LIMIT = 40000, STOP_WAIT_S = 50;
 
 const INSTRUCTIONS =
-  'Scriptorium transcribes lectures/meetings offline on Windows. Use scriptorium_transcribe_file + scriptorium_get_job (~0.4x CPU time, 0.5x with diarize), ' +
+  'Scriptorium transcribes lectures/meetings offline on Windows using Cohere Transcribe 2 Nano. Use scriptorium_transcribe_file + scriptorium_get_job (~0.06x CPU time; longer with diarize), ' +
   'scriptorium_start_recording / scriptorium_control_recording for live capture (mic + system audio; mic "none" = system only; app = one program). ' +
-  'Files go to Documents\\Scriptorium (<title>.wav/.txt). Defaults: language "ko" (pass code or "auto"), diarize false (enable only for multiple speakers). Paginate long transcripts with offset/maxChars.';
+  'Files go to Documents\\Scriptorium (<title>.wav/.txt). Defaults: language "ko" (14 languages or "auto"), style "verbatim" (or "clean" to drop fillers), diarize false (enable only for multiple speakers). Paginate long transcripts with offset/maxChars.';
 
 const str = (description, extra = {}) => ({ type: 'string', description, ...extra });
 const int = (description, extra = {}) => ({ type: 'integer', description, ...extra });
@@ -33,12 +33,13 @@ const tool = (name, title, description, properties, required, annotations) => ({
 const FMT = ['md', 'timed', 'txt', 'srt', 'vtt', 'json'];
 const RO = { readOnlyHint: true }, RW = { readOnlyHint: false, destructiveHint: false }, IDEM = { ...RW, idempotentHint: true };
 const TRANSCRIBE_PROPS = {
-  language: str('Spoken language code (default "ko"; pass code or "auto").', { default: DEFAULT_LANGUAGE }),
+  language: str('Spoken language code (default "ko"; 14 languages or "auto").', { default: DEFAULT_LANGUAGE }),
+  style: str('Transcript style: "verbatim" (default, keeps fillers) or "clean" (removes fillers and repetitions).', { enum: ['verbatim', 'clean'] }),
   diarize: bool('Separate speakers at end (default false; multi-speaker only).'),
   speakers: int('Known speaker count; turns diarize on.', { minimum: 1 }),
   title: str('Title and .wav/.txt file name.'),
   overwrite: bool('Replace existing files with this name (default false).'),
-  prompt: str('Vocabulary hint for Whisper (e.g. "LRU, 세마포어").'),
+  prompt: str('Optional vocabulary hint (used only with custom Whisper models; ignored by Transcribe 2 Nano).'),
 };
 
 const TOOLS = [
@@ -75,9 +76,9 @@ const TOOLS = [
 class ToolError extends Error {}
 const present = v => v !== undefined && v !== null && v !== '';
 const pairArgs = pairs => pairs.flatMap(([k, v]) => (present(v) ? [k, String(v)] : []));
-const envArgs = env => (env ? pairArgs([['--data-dir', env.dataDir], ['--models-dir', env.modelsDir], ['--whisper-model', env.whisperModel], ['--native', env.nativeDir]]) : []);
+const envArgs = env => (env ? pairArgs([['--data-dir', env.dataDir], ['--models-dir', env.modelsDir], ['--model', env.asrModel || env.whisperModel], ['--native', env.nativeDir]]) : []);
 const transcribeArgs = a => [
-  ...pairArgs([['--lang', a.language], ['--speakers', a.speakers], ['--title', a.title], ['--prompt', a.prompt]]),
+  ...pairArgs([['--lang', a.language], ['--style', a.style], ['--speakers', a.speakers], ['--title', a.title], ['--prompt', a.prompt]]),
   ...(a.diarize === true ? ['--diarize'] : a.diarize === false ? ['--no-diarize'] : []),
   ...(a.overwrite === true ? ['--overwrite'] : []),
 ];
@@ -119,7 +120,7 @@ function startJob(env, a) {
   child.unref(); fs.closeSync(out); fs.closeSync(log);
   const job = { jobId: id, pid: child.pid, file, startedAt: new Date().toISOString() };
   fs.writeFileSync(path.join(dir, `${id}.json`), JSON.stringify(job));
-  return { ...job, status: 'running', hint: 'Check with scriptorium_get_job; expect about 0.4x the audio length (0.5x with speaker separation).' };
+  return { ...job, status: 'running', hint: 'Check with scriptorium_get_job; expect about 0.06x the audio length on CPU (longer with speaker separation).' };
 }
 
 function readJob(env, id) {

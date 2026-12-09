@@ -37,7 +37,7 @@ OutputBaseFilename=scriptorium-{#AppVersion}-setup
 SetupIconFile=..\native\scriptorium.ico
 UninstallDisplayIcon={app}\Scriptorium.exe
 UninstallDisplayName=Scriptorium
-; the Whisper model is already quantized and barely compresses; normal keeps the build quick
+; the speech model is already quantized and barely compresses; normal keeps the build quick
 Compression=lzma2/normal
 SolidCompression=no
 WizardStyle=modern
@@ -60,6 +60,15 @@ Name: "desktopicon"; Description: "바탕화면에 바로가기 만들기"; Flag
 Name: "autostart"; Description: "Windows 시작 시 트레이에서 실행"; Flags: unchecked
 Name: "addtopath"; Description: "명령 프롬프트·PowerShell에서 바로 scriptorium 쓰기 (사용자 PATH에 추가)"; Flags: unchecked
 Name: "claude"; Description: "Claude Desktop에 연결 (채팅에서 ""이 강의 녹음해 줘""처럼 요청)"
+
+[InstallDelete]
+; Clean up legacy Whisper v1.x files and CPU q4_k cache when upgrading in place (notes/recordings stay untouched)
+Type: files; Name: "{app}\models\ggml-large-v3-turbo-q5_0.bin"
+Type: files; Name: "{app}\models\ggml-large-v3-turbo-q4_k.bin"
+Type: files; Name: "{app}\native\whisper.dll"
+Type: files; Name: "{app}\LICENSES\whisper.cpp-ggml-MIT.txt"
+Type: files; Name: "{%USERPROFILE}\.scriptorium\cache\*.q4_k.bin"
+Type: files; Name: "{%USERPROFILE}\.scriptorium\cache\*.q4_k.bin.*.tmp"
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

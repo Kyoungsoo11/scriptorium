@@ -142,30 +142,31 @@ test('MCP: start_recording passes outputDevice and app, and the tool documents t
   assert.equal(props.outputDevice.type, 'string');
 });
 
-test('MCP: envArgs and child CLI invocations propagate --data-dir, --models-dir, --whisper-model and --native', async () => {
-  const { envArgs } = require('../src/mcp');
+test('MCP: envArgs and child CLI invocations propagate --data-dir, --models-dir, --model and --native', async () => {
+  const { envArgs, transcribeArgs } = require('../src/mcp');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptorium-mcp-env-'));
   const homeDir = path.join(root, 'ignored-home');
   const dataDir = path.join(root, 'custom-data');
   const modelsDir = path.join(root, 'custom-models');
-  const whisperModel = path.join(root, 'custom-whisper.bin');
+  const asrModel = path.join(root, 'custom-model.gguf');
   const nativeDir = path.join(root, 'custom-native');
   const audioFile = path.join(root, 'sample.wav');
   fs.mkdirSync(homeDir, { recursive: true });
   fs.writeFileSync(audioFile, 'not-real-wav');
 
   try {
-    assert.deepEqual(envArgs({ dataDir, modelsDir, whisperModel, nativeDir }), [
+    assert.deepEqual(envArgs({ dataDir, modelsDir, asrModel, nativeDir }), [
       '--data-dir',
       dataDir,
       '--models-dir',
       modelsDir,
-      '--whisper-model',
-      whisperModel,
+      '--model',
+      asrModel,
       '--native',
       nativeDir,
     ]);
     assert.deepEqual(envArgs({}), []);
+    assert.deepEqual(transcribeArgs({ style: 'clean', language: 'ko' }), ['--lang', 'ko', '--style', 'clean']);
 
     const p = spawn(
       process.execPath,
@@ -176,8 +177,8 @@ test('MCP: envArgs and child CLI invocations propagate --data-dir, --models-dir,
         dataDir,
         '--models-dir',
         modelsDir,
-        '--whisper-model',
-        whisperModel,
+        '--model',
+        asrModel,
         '--native',
         nativeDir,
       ],
@@ -197,12 +198,12 @@ test('MCP: envArgs and child CLI invocations propagate --data-dir, --models-dir,
 
     await rpc(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {} });
 
-    // scriptorium_start_recording calls runCli() -> child should use custom --native / --whisper-model / --models-dir / --data-dir
+    // scriptorium_start_recording calls runCli() -> child should use custom --native / --model / --models-dir / --data-dir
     const rec = await rpc(2, 'tools/call', { name: 'scriptorium_start_recording', arguments: { title: 'mcp-env-test' } });
     assert.equal(rec.result.isError, true);
     const recMsg = rec.result.content[0].text;
     assert.ok(recMsg.includes(path.join(nativeDir, 'scriptorium-core.exe')), recMsg);
-    assert.ok(recMsg.includes(whisperModel), recMsg);
+    assert.ok(recMsg.includes(asrModel), recMsg);
     assert.ok(recMsg.includes(path.join(modelsDir, 'silero_vad.onnx')), recMsg);
 
     // scriptorium_transcribe_file calls startJob() -> job & log land in custom dataDir, referencing custom native/models
@@ -226,7 +227,7 @@ test('MCP: envArgs and child CLI invocations propagate --data-dir, --models-dir,
     }
     assert.equal(status.status, 'failed');
     assert.ok(status.error.includes(path.join(nativeDir, 'scriptorium-core.exe')), status.error);
-    assert.ok(status.error.includes(whisperModel), status.error);
+    assert.ok(status.error.includes(asrModel), status.error);
 
     p.stdin.end();
     await new Promise(r => p.on('close', r));

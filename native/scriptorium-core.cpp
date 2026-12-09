@@ -1,4 +1,4 @@
-// scriptorium-core.exe: devices, apps, documents-dir, Media Foundation decode, WASAPI capture, persistent Whisper.
+// scriptorium-core.exe: devices, apps, documents-dir, Media Foundation decode, WASAPI capture, persistent ASR.
 
 #include "app/json.h"
 #include <initguid.h>
@@ -15,7 +15,6 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <fcntl.h>
-#include <intrin.h>
 #include <io.h>
 #include <algorithm>
 #include <array>
@@ -29,9 +28,7 @@
 #include <string>
 #include <thread>
 #include <vector>
-#include "ggml.h"
-#include "ggml-backend.h"
-#include "whisper.h"
+#include "transcribe.h"
 
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "advapi32.lib")
@@ -501,295 +498,246 @@ static int cmdCapture(const std::wstring &micArg, bool useSystem, const std::wst
     return (logj(b), 0);
 }
 
-// ---- whisper ----------------------------------------------------------------------------------
+// ---- speech recognition (transcribe.cpp) ------------------------------------------------------
 
 static bool readExact(void *dst, size_t n) { for (char *p = (char *)dst; n > 0;) { size_t r = fread(p, 1, n, stdin); if (!r) return false; p += r; n -= r; } return true; }
 
-static bool cpuHasAvx2() {
-    int r[4]{}; __cpuid(r, 0); if (r[0] < 7) return false;
-    __cpuid(r, 1); if ((r[2] & (1 << 27)) == 0) return false;
-    if ((_xgetbv(0) & 6) != 6) return false;
-    __cpuidex(r, 7, 0); return (r[1] & (1 << 5)) != 0;
+static std::string toLowerAscii(std::string s) {
+    for (char &c : s) if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+    return s;
 }
 
-static bool hasGpuDevice(int gpu) {
-    if (gpu < 0) return false;
+static transcribe_device_t findGpuDevice(int gpu) {
+    if (gpu < 0) return nullptr;
     int found = 0;
-    for (size_t i = 0, n = ggml_backend_dev_count(); i < n; i++) {
-        auto t = ggml_backend_dev_type(ggml_backend_dev_get(i));
-        if (t == GGML_BACKEND_DEVICE_TYPE_GPU || t == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-            if (found == gpu) return true;
+    for (int i = 0, n = transcribe_device_count(); i < n; i++) {
+        transcribe_device_t d = transcribe_device_get(i);
+        transcribe_device_info info;
+        transcribe_device_info_init(&info);
+        if (transcribe_device_get_info(d, &info) != TRANSCRIBE_OK) continue;
+        if (info.device_type == TRANSCRIBE_DEVICE_TYPE_GPU || info.device_type == TRANSCRIBE_DEVICE_TYPE_IGPU) {
+            if (found == gpu) return d;
             found++;
         }
+    }
+    return nullptr;
+}
+
+static bool endsWithBytes(const std::string &s, const char *suf) {
+    size_t n = strlen(suf);
+    return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+}
+
+static std::string stripTrailingClosers(std::string s) {
+    while (!s.empty()) {
+        char c = s.back();
+        if (c == '"' || c == '\'' || c == ')' || c == ']' || c == ' ') { s.pop_back(); continue; }
+        if (endsWithBytes(s, "\xE2\x80\x9D") || endsWithBytes(s, "\xE2\x80\x99") || endsWithBytes(s, "\xE3\x80\x8D") || endsWithBytes(s, "\xE3\x80\x8F") || endsWithBytes(s, "\xEF\xBC\x89")) {
+            s.resize(s.size() - 3); continue;
+        }
+        break;
+    }
+    return s;
+}
+
+static bool endsWithSentencePunct(const std::string &word, int segWords) {
+    std::string s = stripTrailingClosers(word);
+    if (s.empty()) return false;
+    if (s.back() == '?' || s.back() == '!') return true;
+    if (endsWithBytes(s, "\xE3\x80\x82") || endsWithBytes(s, "\xEF\xBC\x9F") || endsWithBytes(s, "\xEF\xBC\x81")) return true; // 。？！
+    if (s.back() == '.') {
+        if (endsWithBytes(s, "...")) return segWords >= 2;
+        return segWords >= 2 || s.size() >= 6;
     }
     return false;
 }
 
-static bool canOptimizeHeader(const int32_t hp[11]) {
-    int32_t nAudioState = hp[2], nTextState = hp[6];
-    if (nAudioState <= 0 || nAudioState % 256 != 0 || nTextState <= 0 || nTextState % 256 != 0) return false;
-    switch (hp[10] % GGML_QNT_VERSION_FACTOR) {
-        case GGML_FTYPE_MOSTLY_F16:
-        case GGML_FTYPE_MOSTLY_Q8_0:
-        case GGML_FTYPE_MOSTLY_Q5_0:
-        case GGML_FTYPE_MOSTLY_Q5_1:
-        case GGML_FTYPE_MOSTLY_Q5_K:
-        case GGML_FTYPE_MOSTLY_Q6_K:
-        case GGML_FTYPE_MOSTLY_BF16:
-            return true;
-        default:
-            return false;
+static bool endsWithClausePunct(const std::string &word) {
+    std::string s = stripTrailingClosers(word);
+    if (s.empty()) return false;
+    if (s.back() == ',' || s.back() == ';') return true;
+    return endsWithBytes(s, "\xEF\xBC\x8C") || endsWithBytes(s, "\xE3\x80\x81") || endsWithBytes(s, "\xEF\xBC\x9B"); // ，、；
+}
+
+static bool isCjkNoSpace(const std::string &lang, const std::string &sample) {
+    if (lang == "zh" || lang == "ja") return true;
+    if (lang != "auto" && !lang.empty()) return false;
+    size_t cjk = 0, other = 0;
+    for (size_t i = 0; i < sample.size(); ) {
+        unsigned char b0 = (unsigned char)sample[i];
+        uint32_t cp = b0; size_t len = 1;
+        if ((b0 & 0xE0) == 0xC0 && i + 1 < sample.size()) { cp = ((b0 & 0x1F) << 6) | ((unsigned char)sample[i + 1] & 0x3F); len = 2; }
+        else if ((b0 & 0xF0) == 0xE0 && i + 2 < sample.size()) { cp = ((b0 & 0x0F) << 12) | (((unsigned char)sample[i + 1] & 0x3F) << 6) | ((unsigned char)sample[i + 2] & 0x3F); len = 3; }
+        else if ((b0 & 0xF8) == 0xF0 && i + 3 < sample.size()) { cp = ((b0 & 0x07) << 18) | (((unsigned char)sample[i + 1] & 0x3F) << 12) | (((unsigned char)sample[i + 2] & 0x3F) << 6) | ((unsigned char)sample[i + 3] & 0x3F); len = 4; }
+        i += len;
+        if ((cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF)) cjk++;
+        else if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0x00C0 && cp <= 0x024F)) other++;
     }
+    return cjk > 0 && cjk > other;
 }
 
-static void cleanStaleCacheTemps(const std::wstring &cacheDir) {
-    WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW(app::joinPath(cacheDir, L"*.q4_k.bin.*.tmp").c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
-    do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        std::wstring name = fd.cFileName;
-        size_t p = name.rfind(L".q4_k.bin."), dot = name.rfind(L".tmp");
-        if (p == std::wstring::npos || dot == std::wstring::npos || dot <= p + 10) continue;
-        std::wstring pidStr = name.substr(p + 10, dot - (p + 10));
-        wchar_t *end = nullptr;
-        unsigned long pid = wcstoul(pidStr.c_str(), &end, 10);
-        if (end && *end == L'\0' && pid > 0 && !app::processAlive((DWORD)pid))
-            DeleteFileW(app::joinPath(cacheDir, name).c_str());
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
-}
+struct GroupedSeg { int64_t t0 = 0, t1 = 0; std::string text; };
 
-static std::wstring modelStem(const std::wstring &p) {
-    std::wstring n = app::fileName(p);
-    size_t dot = n.find_last_of(L'.');
-    return dot == std::wstring::npos ? n : n.substr(0, dot);
-}
+static std::vector<GroupedSeg> groupWordsToSegments(const transcribe_session *sess, const std::string &lang) {
+    int nw = transcribe_n_words(sess);
+    std::vector<GroupedSeg> out;
+    if (nw <= 0) return out;
+    const char *full = transcribe_full_text(sess);
+    bool noSpace = isCjkNoSpace(lang, full ? std::string(full) : std::string());
 
-static std::wstring cacheHash(const std::wstring &s) {
-    unsigned long long h = 1469598103934665603ULL;
-    for (wchar_t c : s) { h ^= (unsigned long long)c; h *= 1099511628211ULL; }
-    wchar_t b[17]; swprintf_s(b, L"%016llx", h); return b;
-}
-
-static bool convertModelToQ4K(const std::wstring &srcPath, const std::wstring &dstPath) {
-    FILE *fin = _wfopen(srcPath.c_str(), L"rb");
-    if (!fin) return false;
-    struct CloseF { FILE *f = nullptr; ~CloseF() { if (f) fclose(f); } } inGuard{fin};
-
-    uint32_t magic = 0; int32_t hp[11]{};
-    if (fread(&magic, 4, 1, fin) != 1 || magic != GGML_FILE_MAGIC || fread(hp, 4, 11, fin) != 11) return false;
-    if (!canOptimizeHeader(hp)) return false;
-
-    std::wstring tmpPath = dstPath + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
-    FILE *fout = _wfopen(tmpPath.c_str(), L"wb");
-    if (!fout) return false;
-    auto cleanup = [&] { if (fout) { fclose(fout); fout = nullptr; } DeleteFileW(tmpPath.c_str()); return false; };
-
-    int32_t outHp[11]; memcpy(outHp, hp, sizeof outHp);
-    outHp[10] = GGML_QNT_VERSION * GGML_QNT_VERSION_FACTOR + GGML_FTYPE_MOSTLY_Q4_K;
-    if (fwrite(&magic, 4, 1, fout) != 1 || fwrite(outHp, 4, 11, fout) != 11) return cleanup();
-
-    auto copyBlob = [&](size_t bytes) {
-        std::vector<char> b(std::min<size_t>(bytes, 1 << 20));
-        while (bytes > 0) {
-            size_t k = std::min(bytes, b.size());
-            if (fread(b.data(), 1, k, fin) != k || fwrite(b.data(), 1, k, fout) != k) return false;
-            bytes -= k;
+    GroupedSeg cur; int curWords = 0;
+    auto flush = [&] {
+        if (!cur.text.empty()) {
+            if (cur.t1 < cur.t0) cur.t1 = cur.t0;
+            out.push_back(std::move(cur));
+            cur = {};
+            curWords = 0;
         }
-        return true;
     };
 
-    int32_t nMel = 0, nFft = 0, nVocab = 0;
-    if (fread(&nMel, 4, 1, fin) != 1 || fread(&nFft, 4, 1, fin) != 1 || nMel <= 0 || nFft <= 0) return cleanup();
-    if (fwrite(&nMel, 4, 1, fout) != 1 || fwrite(&nFft, 4, 1, fout) != 1 || !copyBlob((size_t)nMel * nFft * sizeof(float))) return cleanup();
-    if (fread(&nVocab, 4, 1, fin) != 1 || nVocab <= 0 || fwrite(&nVocab, 4, 1, fout) != 1) return cleanup();
-    for (int i = 0; i < nVocab; i++) {
-        uint32_t len = 0;
-        if (fread(&len, 4, 1, fin) != 1 || len > 4096 || fwrite(&len, 4, 1, fout) != 1 || !copyBlob(len)) return cleanup();
-    }
+    for (int i = 0; i < nw; i++) {
+        transcribe_word w;
+        transcribe_word_init(&w);
+        if (transcribe_get_word(sess, i, &w) != TRANSCRIBE_OK || !w.text || !w.text[0]) continue;
+        std::string wt = w.text;
+        while (!wt.empty() && wt.front() == ' ') wt.erase(wt.begin());
+        while (!wt.empty() && wt.back() == ' ') wt.pop_back();
+        if (wt.empty()) continue;
 
-    // Initialize ggml FP16 and Q4_K tables once on the main thread before parallel row quantization.
-    if (ggml_context *tctx = ggml_init({0, nullptr, false})) ggml_free(tctx);
-    ggml_quantize_init(GGML_TYPE_Q4_K);
-    struct QFree { ~QFree() { ggml_quantize_free(); } } qGuard;
-
-    const int nWorkers = (int)std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
-    std::vector<char> raw, dst;
-    size_t nTensors = 0;
-    for (;;) {
-        uint8_t ndBuf[4]; size_t nr = fread(ndBuf, 1, 4, fin);
-        if (nr == 0) { if (ferror(fin) || !feof(fin) || nTensors == 0) return cleanup(); break; }
-        if (nr != 4) return cleanup();
-        int32_t nd = 0, len = 0, tt = 0; memcpy(&nd, ndBuf, 4);
-        if (fread(&len, 4, 1, fin) != 1 || fread(&tt, 4, 1, fin) != 1 || nd < 1 || nd > 4 || len <= 0 || len > 512 || tt < 0 || tt >= GGML_TYPE_COUNT) return cleanup();
-        int32_t ne[4]{1, 1, 1, 1}; int64_t nelem = 1;
-        for (int i = 0; i < nd; i++) { if (fread(&ne[i], 4, 1, fin) != 1 || ne[i] <= 0) return cleanup(); nelem *= ne[i]; }
-        std::string name((size_t)len, '\0');
-        if (fread(name.data(), 1, (size_t)len, fin) != (size_t)len) return cleanup();
-
-        ggml_type srcType = (ggml_type)tt;
-        size_t blck = (size_t)ggml_blck_size(srcType), tsz = ggml_type_size(srcType);
-        if (!blck || (size_t)nelem % blck != 0) return cleanup();
-        size_t inBytes = ((size_t)nelem / blck) * tsz;
-        raw.resize(inBytes);
-        if (fread(raw.data(), 1, inBytes, fin) != inBytes) return cleanup();
-
-        const ggml_type_traits *traits = ggml_get_type_traits(srcType);
-        bool wantQ4K = (nd == 2) && (ne[0] % 256 == 0) && name != "encoder.positional_embedding" && name != "decoder.positional_embedding" &&
-                       srcType != GGML_TYPE_Q4_K && (srcType == GGML_TYPE_F32 || (traits && traits->to_float));
-        if (!wantQ4K) {
-            if (fwrite(&nd, 4, 1, fout) != 1 || fwrite(&len, 4, 1, fout) != 1 || fwrite(&tt, 4, 1, fout) != 1 ||
-                fwrite(ne, 4, (size_t)nd, fout) != (size_t)nd || fwrite(name.data(), 1, (size_t)len, fout) != (size_t)len ||
-                fwrite(raw.data(), 1, inBytes, fout) != inBytes) return cleanup();
-            nTensors++;
-            continue;
+        if (curWords > 0) {
+            int64_t gap = w.t0_ms - cur.t1;
+            int64_t span = cur.t1 - cur.t0;
+            if (gap >= 800 || (span >= 10000 && gap >= 350) || span >= 15000) flush();
         }
-
-        const int64_t ncols = ne[0], nrows = ne[1];
-        const size_t srcRowBytes = ggml_row_size(srcType, ncols), dstRowBytes = ggml_row_size(GGML_TYPE_Q4_K, ncols);
-        dst.resize((size_t)nrows * dstRowBytes);
-        int nt = (int)std::min<int64_t>(nWorkers, std::max<int64_t>(1, nrows / 64));
-        auto work = [&](int64_t r0, int64_t r1) {
-            constexpr int64_t kBatch = 32;
-            std::vector<float> batchBuf(srcType == GGML_TYPE_F32 ? 0 : (size_t)(std::min(kBatch, r1 - r0) * ncols));
-            for (int64_t r = r0; r < r1; r += kBatch) {
-                int64_t cnt = std::min(kBatch, r1 - r);
-                char *dp = dst.data() + (size_t)r * dstRowBytes;
-                const float *fp = nullptr;
-                if (srcType == GGML_TYPE_F32) {
-                    fp = (const float *)(raw.data() + (size_t)r * srcRowBytes);
-                } else {
-                    for (int64_t i = 0; i < cnt; i++)
-                        traits->to_float(raw.data() + (size_t)(r + i) * srcRowBytes, batchBuf.data() + (size_t)(i * ncols), ncols);
-                    fp = batchBuf.data();
-                }
-                ggml_quantize_chunk(GGML_TYPE_Q4_K, fp, dp, 0, cnt, ncols, nullptr);
-            }
-        };
-        if (nt <= 1) work(0, nrows);
-        else {
-            std::vector<std::thread> pool; pool.reserve((size_t)nt - 1);
-            struct JoinAll { std::vector<std::thread> &v; ~JoinAll() { for (auto &th : v) if (th.joinable()) th.join(); } } joiner{pool};
-            int64_t chunk = (nrows + nt - 1) / nt;
-            for (int t = 1; t < nt; t++) {
-                int64_t r0 = t * chunk, r1 = std::min(nrows, r0 + chunk);
-                if (r0 < r1) pool.emplace_back(work, r0, r1);
-            }
-            work(0, std::min(nrows, chunk));
+        if (curWords == 0) {
+            cur.t0 = w.t0_ms;
+            cur.t1 = std::max(w.t0_ms, w.t1_ms);
+            cur.text = wt;
+        } else {
+            if (!noSpace) cur.text.push_back(' ');
+            cur.text += wt;
+            if (w.t1_ms > cur.t1) cur.t1 = w.t1_ms;
         }
+        curWords++;
 
-        int32_t outTt = (int32_t)GGML_TYPE_Q4_K;
-        if (fwrite(&nd, 4, 1, fout) != 1 || fwrite(&len, 4, 1, fout) != 1 || fwrite(&outTt, 4, 1, fout) != 1 ||
-            fwrite(ne, 4, (size_t)nd, fout) != (size_t)nd || fwrite(name.data(), 1, (size_t)len, fout) != (size_t)len ||
-            fwrite(dst.data(), 1, dst.size(), fout) != dst.size()) return cleanup();
-        nTensors++;
+        int64_t span = cur.t1 - cur.t0;
+        if (endsWithSentencePunct(wt, curWords) || (span >= 10000 && endsWithClausePunct(wt))) flush();
     }
-
-    bool ok = fflush(fout) == 0 && !ferror(fout);
-    fclose(fout); fout = nullptr;
-    if (!ok) return cleanup();
-    if (!MoveFileExW(tmpPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        DeleteFileW(tmpPath.c_str());
-        return app::fileExists(dstPath);
-    }
-    return true;
+    flush();
+    return out;
 }
 
-static std::wstring maybeOptimizeModel(const std::wstring &model, const std::wstring &cacheDir, bool useGpu, int gpu) {
-    if (cacheDir.empty() || !cpuHasAvx2() || (useGpu && hasGpuDevice(gpu))) return model;
-    if (app::dirExists(cacheDir)) cleanStaleCacheTemps(cacheDir);
-    WIN32_FILE_ATTRIBUTE_DATA st{};
-    if (!GetFileAttributesExW(model.c_str(), GetFileExInfoStandard, &st)) return model;
-    FILE *f = _wfopen(model.c_str(), L"rb");
-    if (!f) return model;
-    uint32_t magic = 0; int32_t hp[11]{};
-    bool valid = fread(&magic, 4, 1, f) == 1 && magic == GGML_FILE_MAGIC && fread(hp, 4, 11, f) == 11;
-    fclose(f);
-    if (!valid || !canOptimizeHeader(hp)) return model;
+static int cmdTranscribe(const std::wstring &model, const std::string &lang, int threads, const std::string &style, const std::string &prompt, bool useGpu, int gpu, bool verbose) {
+    if (!verbose) transcribe_log_set([](transcribe_log_level, const char *, void *) {}, nullptr);
 
-    std::wstring stem = modelStem(model);
-    std::wstring key = app::lowerText(app::fullPath(model)) + L"|" + std::to_wstring(((uint64_t)st.nFileSizeHigh << 32) | st.nFileSizeLow) +
-                       L"|" + std::to_wstring(((uint64_t)st.ftLastWriteTime.dwHighDateTime << 32) | st.ftLastWriteTime.dwLowDateTime);
-    std::wstring cached = app::joinPath(cacheDir, stem + L"-" + cacheHash(key) + L".q4_k.bin");
-    if (app::fileExists(cached)) return cached;
+    std::string binDir = utf8(app::parentDir(app::exePath()));
+    transcribe_backend_init_params bp;
+    transcribe_backend_init_params_init(&bp);
+    bp.artifact_dir = binDir.c_str();
+    bp.allowed_backends = useGpu ? TRANSCRIBE_BACKEND_MASK_ALL : TRANSCRIBE_BACKEND_MASK_CPU;
+    transcribe_status st = transcribe_init_backends_ex(&bp);
+    if (st != TRANSCRIBE_OK) return fail(std::string("cannot initialize speech backends (") + transcribe_status_string(st) + ")");
 
-    app::makeDirs(cacheDir);
-    logj(JObj().str("event", "optimizing").done());
-    if (!convertModelToQ4K(model, cached)) return model;
-
-    // Remove older cached versions of the same model stem.
-    WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW(app::joinPath(cacheDir, stem + L"-*.q4_k.bin").c_str(), &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        std::wstring keep = app::lowerText(app::fileName(cached));
-        do {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && app::lowerText(fd.cFileName) != keep)
-                DeleteFileW(app::joinPath(cacheDir, fd.cFileName).c_str());
-        } while (FindNextFileW(h, &fd));
-        FindClose(h);
+    transcribe_model_load_params lp;
+    transcribe_model_load_params_init(&lp);
+    lp.no_mmap = false;
+    if (!useGpu) {
+        lp.backend = TRANSCRIBE_BACKEND_CPU;
+    } else {
+        lp.backend = TRANSCRIBE_BACKEND_AUTO;
+        if (transcribe_device_t dev = findGpuDevice(gpu)) lp.device = dev;
     }
-    return cached;
-}
 
-static int cmdWhisper(const std::wstring &model, const std::string &lang, int threads, int beam, const std::string &prompt, bool useGpu, int gpu, bool verbose, const std::wstring &cacheDir) {
-    if (!verbose) whisper_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
-    ggml_backend_load_all_from_path(utf8(app::parentDir(app::exePath())).c_str());
-    std::wstring loadPath = maybeOptimizeModel(model, cacheDir, useGpu, gpu);
-    whisper_context_params cp = whisper_context_default_params(); cp.use_gpu = useGpu; cp.flash_attn = true; cp.gpu_device = gpu;
-    auto openCtx = [&](const std::wstring &path, bool *opened) -> whisper_context * {
-        FILE *f = _wfopen(path.c_str(), L"rb");
-        if (opened) *opened = f != nullptr;
-        if (!f) return nullptr;
-        whisper_model_loader loader{f, [](void *c, void *o, size_t n) { return fread(o, 1, n, (FILE *)c); }, [](void *c) { return feof((FILE *)c) != 0; }, [](void *c) { fclose((FILE *)c); }};
-        return whisper_init_with_params(&loader, cp);
-    };
-    bool opened = false;
-    whisper_context *ctx = openCtx(loadPath, &opened);
-    if (!ctx && loadPath != model) {
-        DeleteFileW(loadPath.c_str());
-        loadPath = model;
-        ctx = openCtx(model, &opened);
+    transcribe_model *m = nullptr;
+    std::string modelUtf8 = utf8(model);
+    st = transcribe_model_load_file(modelUtf8.c_str(), &lp, &m);
+    if (st != TRANSCRIBE_OK || !m) return fail("cannot load model " + modelUtf8 + " (" + transcribe_status_string(st) + ")");
+    struct ModelGuard { transcribe_model *p = nullptr; ~ModelGuard() { if (p) transcribe_model_free(p); } } modelGuard{m};
+
+    transcribe_session_params sp;
+    transcribe_session_params_init(&sp);
+    sp.n_threads = threads;
+    transcribe_session *sess = nullptr;
+    st = transcribe_session_init(m, &sp, &sess);
+    if (st != TRANSCRIBE_OK || !sess) return fail(std::string("cannot initialize speech session (") + transcribe_status_string(st) + ")");
+    struct SessGuard { transcribe_session *p = nullptr; ~SessGuard() { if (p) transcribe_session_free(p); } } sessGuard{sess};
+
+    transcribe_capabilities caps;
+    transcribe_capabilities_init(&caps);
+    transcribe_model_get_capabilities(m, &caps);
+    const char *rawBackend = transcribe_model_backend(m);
+    std::string backend = toLowerAscii(rawBackend && rawBackend[0] ? rawBackend : "cpu");
+    const char *arch = transcribe_model_arch_string(m);
+    const char *variant = transcribe_model_variant_string(m);
+    std::string sysInfo = rawBackend && rawBackend[0] ? rawBackend : "CPU";
+    if (transcribe_device_t dev = transcribe_model_device(m)) {
+        transcribe_device_info di;
+        transcribe_device_info_init(&di);
+        if (transcribe_device_get_info(dev, &di) == TRANSCRIBE_OK && di.description && di.description[0]) {
+            sysInfo += std::string(" (") + di.description + ")";
+        }
     }
-    if (!ctx) return fail((opened ? "cannot load model " : "cannot open model ") + utf8(loadPath));
-    const char *sysInfo = whisper_print_system_info();
-    logj(JObj().str("event", "ready").flag("multilingual", whisper_is_multilingual(ctx)).str("system", sysInfo ? sysInfo : "").done());
+    const bool supportsStyle = transcribe_model_supports(m, TRANSCRIBE_FEATURE_TRANSCRIPT_STYLE);
+    const bool supportsPrompt = transcribe_model_supports(m, TRANSCRIBE_FEATURE_CONTEXT_PROMPT);
+
+    logj(JObj().str("event", "ready").flag("multilingual", caps.n_languages > 1 || caps.supports_language_detect)
+             .str("backend", backend).str("arch", arch ? arch : "").str("variant", variant ? variant : "").str("system", sysInfo).done());
 
     std::vector<float> pcm; char line[256];
     while (fgets(line, sizeof line, stdin)) {
         long long id = 0, offsetMs = 0, n = 0; char reqLang[16] = "";
         if (sscanf(line, "T %lld %lld %lld %15s", &id, &offsetMs, &n, reqLang) < 3 || n < 0) { logj("{\"error\":\"bad request header\"}"); continue; }
-        pcm.resize((size_t)n); if (!readExact(pcm.data(), (size_t)n * sizeof(float))) break;
+        pcm.resize((size_t)n); if (n > 0 && !readExact(pcm.data(), (size_t)n * sizeof(float))) break;
         std::string useLang = reqLang[0] ? reqLang : lang;
-        whisper_full_params p = whisper_full_default_params(beam > 1 ? WHISPER_SAMPLING_BEAM_SEARCH : WHISPER_SAMPLING_GREEDY);
-        p.greedy.best_of = std::max(1, beam);
-        if (beam > 1) p.beam_search.beam_size = beam;
-        p.n_threads = threads; p.language = useLang.c_str(); p.translate = false; p.no_context = true;
-        p.print_progress = p.print_realtime = p.print_special = p.print_timestamps = false; p.suppress_nst = p.token_timestamps = true;
-        if (!prompt.empty()) p.initial_prompt = prompt.c_str();
-        if (pcm.size() < (size_t)SR) pcm.resize(SR + SR / 10, 0.f);
 
         JObj res; res.num("id", id);
-        if (whisper_full(ctx, p, pcm.data(), (int)pcm.size()) != 0) res.str("error", "recognition failed");
-        else {
-            const char *ls = whisper_lang_str(whisper_full_lang_id(ctx)); std::string segs = "[";
-            for (int i = 0, ns = whisper_full_n_segments(ctx); i < ns; i++) {
-                long long t0 = whisper_full_get_segment_t0(ctx, i) * 10 + offsetMs, t1 = whisper_full_get_segment_t1(ctx, i) * 10 + offsetMs, k0 = -1, k1 = -1;
-                for (int j = 0, nt = whisper_full_n_tokens(ctx, i); j < nt; j++) {
-                    whisper_token_data td = whisper_full_get_token_data(ctx, i, j);
-                    if (td.id >= whisper_token_eot(ctx) || td.t0 < 0 || td.t1 <= td.t0) continue;
-                    if (k0 < 0 || td.t0 * 10 + offsetMs < k0) k0 = td.t0 * 10 + offsetMs;
-                    if (td.t1 * 10 + offsetMs > k1) k1 = td.t1 * 10 + offsetMs;
+        if (n == 0) {
+            res.str("lang", useLang == "auto" ? "" : useLang).raw("segments", "[]");
+            fprintf(stdout, "%s\n", res.done().c_str()); fflush(stdout);
+            continue;
+        }
+        int64_t pcmMs = (int64_t)((double)pcm.size() * 1000.0 / SR);
+        if (pcm.size() < (size_t)(SR / 2)) pcm.resize((size_t)(SR / 2), 0.f);
+
+        transcribe_run_params rp;
+        transcribe_run_params_init(&rp);
+        rp.task = TRANSCRIBE_TASK_TRANSCRIBE;
+        rp.timestamps = TRANSCRIBE_TIMESTAMPS_AUTO;
+        rp.language = (useLang.empty() || useLang == "auto") ? nullptr : useLang.c_str();
+        if (supportsStyle) rp.transcript_style = (style == "clean") ? TRANSCRIBE_TRANSCRIPT_STYLE_CLEAN : TRANSCRIBE_TRANSCRIPT_STYLE_VERBATIM;
+        if (!prompt.empty() && supportsPrompt) rp.prompt = prompt.c_str();
+
+        st = transcribe_run(sess, pcm.data(), (int)pcm.size(), &rp);
+        if (st != TRANSCRIBE_OK && st != TRANSCRIBE_ERR_OUTPUT_TRUNCATED) {
+            res.str("error", std::string("recognition failed (") + transcribe_status_string(st) + ")");
+        } else {
+            const char *det = transcribe_detected_language(sess);
+            std::string outLang = (det && det[0]) ? det : (useLang == "auto" ? "" : useLang);
+            std::string segs = "[";
+            bool firstSeg = true;
+            if (transcribe_returned_timestamp_kind(sess) == TRANSCRIBE_TIMESTAMPS_WORD && transcribe_n_words(sess) > 0) {
+                for (const GroupedSeg &g : groupWordsToSegments(sess, outLang.empty() ? useLang : outLang)) {
+                    int64_t t0 = g.t0 + offsetMs;
+                    int64_t t1 = std::max(g.t1, g.t0 + 160) + offsetMs;
+                    segs += (firstSeg ? "" : ",") + JObj().num("start", t0).num("end", t1).num("tokStart", t0).num("tokEnd", t1).raw("noSpeech", "0.000").str("text", g.text).done();
+                    firstSeg = false;
                 }
-                char prob[32]; snprintf(prob, sizeof prob, "%.3f", whisper_full_get_segment_no_speech_prob(ctx, i));
-                const char *st = whisper_full_get_segment_text(ctx, i);
-                segs += (i ? "," : "") + JObj().num("start", t0).num("end", t1).num("tokStart", k0).num("tokEnd", k1).raw("noSpeech", prob).str("text", st ? st : "").done();
+            } else {
+                for (int i = 0, ns = transcribe_n_segments(sess); i < ns; i++) {
+                    transcribe_segment seg;
+                    transcribe_segment_init(&seg);
+                    if (transcribe_get_segment(sess, i, &seg) != TRANSCRIBE_OK || !seg.text || !seg.text[0]) continue;
+                    int64_t t0 = seg.t0_ms + offsetMs;
+                    int64_t t1 = (seg.t1_ms > seg.t0_ms ? seg.t1_ms : std::max<int64_t>(seg.t0_ms + 160, pcmMs)) + offsetMs;
+                    segs += (firstSeg ? "" : ",") + JObj().num("start", t0).num("end", t1).num("tokStart", t0).num("tokEnd", t1).raw("noSpeech", "0.000").str("text", seg.text).done();
+                    firstSeg = false;
+                }
             }
-            res.str("lang", ls ? ls : "").raw("segments", segs + "]");
+            res.str("lang", outLang).raw("segments", segs + "]");
         }
         fprintf(stdout, "%s\n", res.done().c_str()); fflush(stdout);
     }
-    return (whisper_free(ctx), 0);
+    return 0;
 }
 
 // ---- main -------------------------------------------------------------------------------------
@@ -797,7 +745,7 @@ static int cmdWhisper(const std::wstring &model, const std::string &lang, int th
 int wmain(int argc, wchar_t **argv) {
     _setmode(_fileno(stdout), _O_BINARY); _setmode(_fileno(stdin), _O_BINARY);
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    if (argc < 2) return fail("usage: scriptorium-core devices | apps | documents-dir | decode <file> | capture [...] | whisper --model <file> [...]");
+    if (argc < 2) return fail("usage: scriptorium-core devices | apps | documents-dir | decode <file> | capture [...] | transcribe --model <file> [...]");
     std::wstring cmd = argv[1];
     auto opt = [&](const wchar_t *k, const std::wstring &def) { for (int i = 2; i + 1 < argc; i++) if (k == std::wstring(argv[i])) return std::wstring(argv[i + 1]); return def; };
     auto flag = [&](const wchar_t *k) { for (int i = 2; i < argc; i++) if (k == std::wstring(argv[i])) return true; return false; };
@@ -810,11 +758,12 @@ int wmain(int argc, wchar_t **argv) {
         if ((!output.empty() || !app.empty()) && flag(L"--no-system")) return fail((output.empty() ? std::string("--app") : "--output-device") + " and --no-system cannot be used together");
         return cmdCapture(opt(L"--mic", L"default"), !flag(L"--no-system"), output, app);
     }
-    if (cmd == L"whisper") {
-        std::wstring model = opt(L"--model", L""); if (model.empty()) return fail("whisper needs --model");
+    if (cmd == L"transcribe" || cmd == L"whisper") {
+        std::wstring model = opt(L"--model", L""); if (model.empty()) return fail(utf8(cmd) + " needs --model");
         int defT = (int)std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u);
-        return cmdWhisper(model, utf8(opt(L"--lang", L"auto")), _wtoi(opt(L"--threads", std::to_wstring(defT)).c_str()), _wtoi(opt(L"--beam", L"1").c_str()),
-                          utf8(opt(L"--prompt", L"")), !flag(L"--no-gpu"), _wtoi(opt(L"--gpu", L"0").c_str()), flag(L"--verbose"), opt(L"--cache-dir", L""));
+        return cmdTranscribe(model, utf8(opt(L"--lang", L"auto")), _wtoi(opt(L"--threads", std::to_wstring(defT)).c_str()),
+                             utf8(opt(L"--style", L"verbatim")), utf8(opt(L"--prompt", L"")),
+                             !flag(L"--no-gpu"), _wtoi(opt(L"--gpu", L"0").c_str()), flag(L"--verbose"));
     }
     return fail("unknown command");
 }

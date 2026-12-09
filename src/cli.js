@@ -25,12 +25,12 @@ Commands:
   setup-claude [--remove [--if-own]] [--dry-run] [--config <file>] | mcp
 
 Options:
-  Shared: --lang <code|auto> (ko) --diarize --speakers <n> --prompt <t> --backend <auto|cpu|gpu>
-          --gpu <idx> --threads <n> --beam <n> --vad-threshold <0-1> --title <t> --output-dir <d>
+  Shared: --lang <code|auto> (ko) --style <verbatim|clean> --diarize --speakers <n> --backend <auto|cpu|gpu>
+          --gpu <idx> --threads <n> --vad-threshold <0-1> --title <t> --output-dir <d>
           --overwrite --no-text --no-save --format <json|srt|vtt|txt|md|timed> --out <f> --stream
   Record: --duration <t> --mic <id|default|none> --output-device <id|default> --no-system
           --app <exe|pid> --audio-out <f.wav> --no-audio --detach
-  Global: --data-dir <d> --models-dir <d> --whisper-model <f> --quiet
+  Global: --data-dir <d> --models-dir <d> --model <f> --quiet
 `;
 
 const COMMANDS = {

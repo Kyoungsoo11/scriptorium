@@ -1,5 +1,5 @@
 'use strict';
-// Wrappers around scriptorium-core.exe: devices/apps, MF decoding, WASAPI capture, persistent Whisper.
+// Wrappers around scriptorium-core.exe: devices/apps, MF decoding, WASAPI capture, persistent ASR.
 
 const childProcess = require('node:child_process');
 const { EventEmitter } = require('node:events');
@@ -109,13 +109,14 @@ class Capture extends EventEmitter {
 }
 
 class Whisper {
-  constructor(env, { language = 'auto', threads, beam, prompt, gpu, useGpu = true, verbose = false, onStatus } = {}) {
+  constructor(env, { language = 'auto', threads, style, beam, prompt, gpu, useGpu = true, verbose = false, onStatus } = {}) {
+    const model = env.asrModel || env.whisperModel;
     const args = [
-      'whisper', '--model', env.whisperModel, '--lang', language,
-      ...(env.cacheDir ? ['--cache-dir', env.cacheDir] : []),
-      ...(threads ? ['--threads', String(threads)] : []), ...(beam ? ['--beam', String(beam)] : []),
-      ...(prompt ? ['--prompt', prompt] : []), ...(!useGpu ? ['--no-gpu'] : []),
-      ...(gpu !== undefined ? ['--gpu', String(gpu)] : []), ...(verbose ? ['--verbose'] : []),
+      'transcribe', '--model', model, '--lang', language,
+      ...(threads ? ['--threads', String(threads)] : []), ...(style ? ['--style', style] : []),
+      ...(beam ? ['--beam', String(beam)] : []), ...(prompt ? ['--prompt', prompt] : []),
+      ...(!useGpu ? ['--no-gpu'] : []), ...(gpu !== undefined ? ['--gpu', String(gpu)] : []),
+      ...(verbose ? ['--verbose'] : []),
     ];
     Object.assign(this, { env, args, onStatus, pending: new Map(), nextId: 1, closed: false, exitError: null });
   }
@@ -132,8 +133,7 @@ class Whisper {
         this.pending.clear();
       };
       jsonLines(this.proc.stderr, m => {
-        if (m.event === 'ready') { ready = true; this.system = m.system; resolve(m); }
-        else if (m.event === 'optimizing') this.onStatus?.('optimizing speech model for CPU (one-time)');
+        if (m.event === 'ready') { ready = true; this.system = m.system; this.backend = m.backend; resolve(m); }
         else if (m.error) lastError = m.error;
       });
       jsonLines(this.proc.stdout, m => {
@@ -171,4 +171,4 @@ class Whisper {
   }
 }
 
-module.exports = { listDevices, listApps, decodeFile, Capture, Whisper, FloatStream };
+module.exports = { listDevices, listApps, decodeFile, Capture, Whisper, Recognizer: Whisper, FloatStream };

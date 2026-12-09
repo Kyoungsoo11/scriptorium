@@ -1,5 +1,5 @@
 'use strict';
-// Shared transcription pipeline (VAD -> <=28 s packed chunks -> Whisper -> optional diarization).
+// Shared transcription pipeline (VAD -> <=28 s packed chunks -> Transcribe 2 Nano -> optional diarization).
 
 const fs = require('node:fs');
 const { Whisper } = require('./native');
@@ -28,11 +28,11 @@ class TranscriptionRun {
 
   async start() {
     const o = this.options;
-    this.whisper = new Whisper(this.env, { language: o.language || 'auto', threads: o.threads, beam: o.beam, prompt: o.prompt, useGpu: o.useGpu !== false, gpu: o.gpu, onStatus: this.log });
+    this.whisper = new Whisper(this.env, { language: o.language || 'auto', threads: o.threads, style: o.style, beam: o.beam, prompt: o.prompt, useGpu: o.useGpu !== false, gpu: o.gpu, onStatus: this.log });
     this.log('loading speech recognizer');
     const ready = await this.whisper.start();
     if (this.error) throw this.error;
-    this.backend = /VULKAN = 1|Vulkan/i.test(ready.system || '') && o.useGpu !== false ? 'vulkan' : 'cpu';
+    this.backend = (ready.backend === 'vulkan' || /VULKAN = 1|Vulkan/i.test(ready.system || '')) && o.useGpu !== false ? 'vulkan' : 'cpu';
     this.detector = new SpeechDetector(this.env, { threshold: o.vadThreshold });
     this.packer = new ChunkPacker();
     if (this.store) {

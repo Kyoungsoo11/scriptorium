@@ -173,16 +173,18 @@ test('app command reports a missing tray app instead of failing silently', () =>
   assert.match(r.stderr, /scripts\\build-app\.cmd/);
 });
 
-test('resolveEnv points at the tray app, cacheDir, and prefers q4_k model when present', () => {
-  const { resolveEnv } = require('../src/env');
+test('resolveEnv points at the tray app and Transcribe 2 Nano model, with --model and --whisper-model overrides', () => {
+  const { resolveEnv, MODEL_FILES } = require('../src/env');
   const env = resolveEnv();
   assert.equal(path.basename(env.appExe), 'Scriptorium.exe');
-  assert.equal(path.basename(env.cacheDir), 'cache');
+  assert.equal(path.basename(env.asrModel), MODEL_FILES.asr);
+  assert.equal(env.whisperModel, env.asrModel);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptorium-models-'));
   try {
-    assert.equal(path.basename(resolveEnv({ 'models-dir': dir }).whisperModel), 'ggml-large-v3-turbo-q5_0.bin');
-    fs.writeFileSync(path.join(dir, 'ggml-large-v3-turbo-q4_k.bin'), '');
-    assert.equal(path.basename(resolveEnv({ 'models-dir': dir }).whisperModel), 'ggml-large-v3-turbo-q4_k.bin');
+    assert.equal(path.basename(resolveEnv({ 'models-dir': dir }).asrModel), 'cohere-transcribe-2.0-nano-Q4_K_M.gguf');
+    const custom = path.join(dir, 'custom.gguf');
+    assert.equal(resolveEnv({ model: custom }).asrModel, path.resolve(custom));
+    assert.equal(resolveEnv({ 'whisper-model': custom }).asrModel, path.resolve(custom));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

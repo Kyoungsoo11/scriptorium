@@ -13,13 +13,13 @@
 
 ## 정확도를 높이려면 (권장)
 
-Whisper는 처음 듣는 전문 용어·고유명사를 비슷한 소리의 다른 말로 적는다. 두 가지를 해 두면 결과가 크게 좋아진다.
+기본 전사 엔진은 **Cohere Transcribe 2 Nano** (`cohere-transcribe-2.0-nano-Q4_K_M.gguf`, 14개 언어 + 자동 감지, 10 ms 단어 타임스탬프)를 사용한다.
 
-1. **녹음·전사 시 단어 힌트를 준다.** 강의 주제의 핵심 용어, 교수·발표자 이름 등을 쉼표로 짧게 나열한다.
-   - CLI: `--prompt "페이지 교체, LRU, 스래싱, 세마포어"`
-   - 트레이 앱: 새 녹음 → 고급 설정 → **단어 힌트**
-   - Claude: "단어 힌트는 'LRU, 세마포어'로 해 줘" (`prompt` 인자)
-2. **전사본을 정리·요약할 때 강의 자료를 함께 준다.** 전사본을 Claude 등에 넘길 때 같은 회차의 슬라이드·PDF·강의 계획서를 같이 주면, 잘못 들린 용어를 자료 기준으로 바로잡고 내용을 자료 구조에 맞춰 정리할 수 있다.
+1. **전사 문체 선택 (`--style`).** 기본값(`verbatim`)은 말한 내용을 그대로 옮기고, `--style clean`은 "음", "어" 같은 군더더기·반복을 줄여 깔끔하게 정리한다.
+   - CLI: `--style clean`
+   - 트레이 앱: 새 녹음 → 고급 설정 → **전사 문체**
+   - Claude: "군더더기 정리 문체(`style: clean`)로 전사해 줘"
+2. **전사본을 정리·요약할 때 강의 자료를 함께 준다.** 전사본을 Claude 등에 넘길 때 같은 회차의 슬라이드·PDF·강의 계획서를 같이 주면, 전문 용어나 고유명사를 자료 기준으로 바로잡고 내용을 자료 구조에 맞춰 정리할 수 있다.
 
 ## 설치
 
@@ -38,13 +38,13 @@ scriptorium doctor
 `"ok":true`가 나오면 준비 완료. 코드 서명이 없어 SmartScreen 경고가 뜨면 "추가 정보 → 실행".
 제거해도 노트·녹음(`%USERPROFILE%\.scriptorium`, `문서\Scriptorium`)은 남는다.
 
-**요구 사항**: Windows 10/11 x64 (AVX2 권장), 메모리 2 GB 이상, 디스크 약 760 MB (+ 첫 실행 시 모델 캐시 약 450 MB). 런타임·모델은 모두 포함되어 있다.
+**요구 사항**: Windows 10/11 x64 (AVX2 권장), 메모리 2 GB 이상, 디스크 약 530 MB (별도 모델 캐시 불필요). 런타임·모델은 모두 포함되어 있다.
 
 ## 트레이 앱
 
 시작 메뉴의 **Scriptorium** (또는 `scriptorium app`). 알림 영역 아이콘으로 상주한다.
 
-- **새 녹음**: 제목, 소리(마이크+컴퓨터 / 컴퓨터만 / 마이크만), 마이크, 스피커, 프로그램, 언어. 고급 설정: 화자 분리, 시간 제한, 단어 힌트
+- **새 녹음**: 제목, 소리(마이크+컴퓨터 / 컴퓨터만 / 마이크만), 마이크, 스피커, 프로그램, 언어. 고급 설정: 화자 분리, 시간 제한, 전사 문체
 - **진행 중**: 녹음별 최근 문장, 일시 정지·재개·정지. 여러 녹음을 동시에 할 수 있다
 - 결과는 `문서\Scriptorium\<제목>.wav`와 `<제목>.txt`. 전사본은 녹음 중에도 계속 갱신된다
 - 아이콘: 빨간 점 = 녹음 중, 파란 점 = 전사 중. 창을 닫아도 녹음은 계속된다
@@ -75,7 +75,10 @@ scriptorium doctor
 
 ```powershell
 # 파일 전사 → 문서\Scriptorium\3주차.txt (기본 언어 한국어)
-scriptorium transcribe 3주차.m4a --prompt "페이지 교체, LRU, 스래싱"
+scriptorium transcribe 3주차.m4a
+
+# 군더더기 제거 문체로 전사
+scriptorium transcribe 3주차.m4a --style clean
 
 # 영어 강의, 자막만 저장
 scriptorium transcribe lecture.mp4 --lang en --no-save --out lecture.srt
@@ -95,21 +98,21 @@ scriptorium stop
 
 | 옵션 | 설명 | 기본값 |
 |---|---|---|
-| `--lang <코드\|auto>` | 언어 | `ko` |
-| `--prompt <텍스트>` | 단어 힌트 | 없음 |
+| `--lang <코드\|auto>` | 언어 (14개 지원: `ko`, `en`, `ja`, `zh`, `fr`, `de`, `es`, `it`, `pt`, `nl`, `pl`, `el`, `vi`, `ar`, `auto`) | `ko` |
+| `--style <verbatim\|clean>` | 전사 문체 (`verbatim` 원문 그대로 / `clean` 군더더기·반복 제거) | `verbatim` |
 | `--diarize`, `--speakers <n>` | 화자 분리 (수를 알면 `--speakers`) | 끔 |
 | `--title`, `--output-dir`, `--overwrite` | 결과 파일 이름·폴더·덮어쓰기 | 파일명/시각, `문서\Scriptorium` |
 | `--format`, `--out` | `json\|srt\|vtt\|txt\|md\|timed` 출력 | 결과 JSON |
 | `--no-save`, `--no-text` | 노트 저장 안 함 / `.txt` 안 씀 | |
 | `--stream` | 진행 이벤트를 JSON Lines로 | |
 | `--vad-threshold <0~1>` | 말소리 감지 민감도 (작은 목소리 놓치면 0.1, 잡음이 문장이 되면 0.3) | `0.15` |
-| `--threads`, `--beam` | CPU 스레드, 탐색 폭 | 2~4 (자동), 1 |
+| `--threads` | CPU 스레드 | 2~4 (자동) |
 | `--duration` | 녹음 시간 (`45m`, `1h30m`, `1:30:00`) | 정지할 때까지 |
 | `--mic <id\|default\|none>`, `--no-system` | 마이크 선택 / 컴퓨터 소리 끔 | 둘 다 녹음 |
 | `--output-device <id>`, `--app <exe\|pid>` | 녹음할 스피커 / 프로그램 (id·exe는 `devices`) | 기본 스피커 전체 |
 | `--detach`, `--audio-out`, `--no-audio` | 백그라운드 / WAV 위치 / WAV 안 남김 | |
 
-전역: `--data-dir`, `--models-dir`, `--whisper-model`, `--quiet`. 전체 목록은 `scriptorium help`.
+전역: `--data-dir`, `--models-dir`, `--model` (호환 별칭 `--whisper-model`), `--quiet`. 전체 목록은 `scriptorium help`.
 
 **종료 코드**: 0 성공, 1 실행 실패, 2 잘못된 사용법, 3 같은 이름의 `.wav`/`.txt`가 이미 있음.
 
@@ -127,7 +130,7 @@ scriptorium setup-claude
 
 예시:
 
-- "`D:\강의\3주차.m4a` 전사해 줘. 단어 힌트는 '세마포어, 뮤텍스'."
+- "`D:\강의\3주차.m4a` 전사해 줘."
 - "크롬 소리만 녹음해 줘. 마이크는 빼고." → "녹음 멈춰."
 - "방금 전사본을 첨부한 강의 슬라이드에 맞춰 용어 고치고 정리해 줘."
 - "SPEAKER_01은 '김민수'로 바꾸고 자막 파일로 바탕화면에 저장해 줘."
@@ -141,23 +144,23 @@ scriptorium setup-claude
 | 녹음·전사본 | `문서\Scriptorium\<제목>.wav`, `.txt` (`SCRIPTORIUM_OUTPUT`) |
 | 노트 DB (SQLite) | `%USERPROFILE%\.scriptorium\scriptorium.db` (`SCRIPTORIUM_HOME`) |
 | 실행 상태·로그 | `%USERPROFILE%\.scriptorium\run\` |
-| CPU 최적화 모델 캐시 | `%USERPROFILE%\.scriptorium\cache\` |
 | 모델 | 프로그램 폴더 `models\` (`SCRIPTORIUM_MODELS`) |
 
 ## 성능
 
-AMD Ryzen 7 8845HS, CPU, 기본 옵션 기준:
+AMD Ryzen 7 8845HS, CPU, 기본 옵션(4스레드, Cohere Transcribe 2 Nano `Q4_K_M`) 기준:
 
-- 전사 시간: 녹음 길이의 약 0.35~0.4배 (화자 분리 시 약 0.5배). 1시간 강의 ≈ 20~25분
-- Whisper 메모리 약 600 MB, CPU 사용률 약 25% (기본 4스레드)
+- 전사 시간: 녹음 길이의 약 0.06배 (실시간의 약 17배). 1시간 강의 ≈ 3.5분
+- 전사 엔진 메모리: 전용(Private) 메모리 피크 약 265 MB (평균 약 205 MB), mmap 가중치 포함 작업 집합 피크 약 565 MB, CPU 사용률 약 20%
+- 모델 로드: 메모리 매핑(mmap)으로 약 0.1초, 별도 첫 실행 캐시 변환 없음
 - 실시간 녹음: 말한 뒤 보통 30초 안에 문장이 나온다
-- 더 빨리: `--threads 8`. AVX2 CPU는 첫 실행 시 `q4_k` 모델 캐시를 한 번(약 10초) 만든다
+- 더 빨리: `--threads 8`
 
 ## 문제 해결
 
 | 증상 | 해결 |
 |---|---|
-| 전문 용어·이름이 틀림 | `--prompt`로 단어 힌트, 정리할 때 강의 자료 함께 제공 |
+| 전문 용어·이름이 틀림 | 전사본 정리 시 강의 자료(슬라이드·PDF)를 함께 제공 |
 | 작은 목소리가 빠짐 / 잡음이 문장이 됨 | `--vad-threshold 0.1` / `0.3` |
 | 다른 언어 녹음이 이상함 | 기본이 한국어. `--lang en` 또는 `--lang auto` |
 | 화자 수가 틀림 | `--speakers 2`처럼 지정. 한 명이면 화자 분리 끄기 |
@@ -172,7 +175,7 @@ AMD Ryzen 7 8845HS, CPU, 기본 옵션 기준:
 - 묶음 안의 다른 언어 문장은 자동 재전사로 메우지만 1.5초 미만 문장은 놓칠 수 있다
 - 화자 분리는 한 사람 목소리를 둘로 나누기도 한다 → 수를 알면 `--speakers`
 - 특정 프로그램 녹음은 Windows 11(빌드 20348+) 필요
-- 동시 녹음은 녹음마다 약 600 MB를 쓰며, 3개 이상이면 실시간 자막이 밀린다
+- 동시 녹음 시 모델 가중치는 `mmap`으로 프로세스 간 공유되며, 녹음당 전용 메모리는 약 200~265 MB 수준이다
 - 미검증: Windows 10, AVX2 없는 CPU, 3시간 이상 녹음
 
 ## 소스에서 빌드
@@ -181,16 +184,16 @@ AMD Ryzen 7 8845HS, CPU, 기본 옵션 기준:
 
 ```powershell
 git clone https://github.com/Kyoungsoo11/scriptorium; cd scriptorium
-git clone --depth 1 --branch v1.9.5 https://github.com/ggml-org/whisper.cpp vendor/whisper.cpp
+git clone --depth 1 --branch v0.6.0 https://github.com/handy-computer/transcribe.cpp vendor/transcribe.cpp
 npm install
-scripts\build-whisper.cmd cpu; scripts\build-core.cmd cpu; scripts\build-app.cmd
+scripts\build-transcribe.cmd cpu; scripts\build-core.cmd cpu; scripts\build-app.cmd
 ```
 
 `models\`에 넣을 파일:
 
 | 파일 | 출처 |
 |---|---|
-| `ggml-large-v3-turbo-q5_0.bin` | [whisper.cpp 모델](https://huggingface.co/ggerganov/whisper.cpp) |
+| `cohere-transcribe-2.0-nano-Q4_K_M.gguf` | [handy-computer/cohere-transcribe-2.0-nano-gguf](https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf) |
 | `silero_vad.onnx` | [sherpa-onnx asr-models](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models) |
 | `pyannote-segmentation-3.0.onnx` | sherpa-onnx `speaker-segmentation-models`의 `sherpa-onnx-pyannote-segmentation-3-0` 안 `model.onnx` |
 | `3dspeaker_eres2net_base_16k.onnx` | sherpa-onnx `speaker-recongition-models`의 `3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx` |
@@ -203,4 +206,4 @@ node scripts/package.js --installer  # + setup.exe (Inno Setup 6 필요)
 
 ## 라이선스
 
-[MIT](LICENSE). 포함된 부품(whisper.cpp, sherpa-onnx, ONNX Runtime, Silero VAD, pyannote, 3D-Speaker, Node.js 등)의 라이선스는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+[MIT](LICENSE). 포함된 부품(transcribe.cpp, Cohere Transcribe 2 Nano, sherpa-onnx, ONNX Runtime, Silero VAD, pyannote, 3D-Speaker, Node.js 등)의 라이선스는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -41,27 +41,27 @@ jobs:
           node-version: '22'
           cache: 'npm'
 
-      - name: Cache whisper.cpp build
+      - name: Cache transcribe.cpp build
         uses: actions/cache@v4
-        id: whisper-cache
+        id: transcribe-cache
         with:
           path: |
-            vendor/whisper.cpp
-            build/whisper-cpu
-          key: whisper-v1.9.5-cpu-${{ runner.os }}-${{ hashFiles('scripts/build-whisper.cmd', 'scripts/patch-whisper.js') }}
+            vendor/transcribe.cpp
+            build/transcribe-cpu
+          key: transcribe-v0.6.0-cpu-${{ runner.os }}-${{ hashFiles('scripts/build-transcribe.cmd', 'scripts/patch-transcribe.js') }}
 
-      - name: Checkout whisper.cpp
-        if: steps.whisper-cache.outputs.cache-hit != 'true'
-        run: git clone --depth 1 --branch v1.9.5 https://github.com/ggml-org/whisper.cpp vendor/whisper.cpp
+      - name: Checkout transcribe.cpp
+        if: steps.transcribe-cache.outputs.cache-hit != 'true'
+        run: git clone --depth 1 --branch v0.6.0 https://github.com/handy-computer/transcribe.cpp vendor/transcribe.cpp
 
-      - name: Build whisper.cpp
-        if: steps.whisper-cache.outputs.cache-hit != 'true'
+      - name: Build transcribe.cpp
+        if: steps.transcribe-cache.outputs.cache-hit != 'true'
         shell: cmd
-        run: scripts\build-whisper.cmd cpu
+        run: scripts\build-transcribe.cmd cpu
 
       - name: Build scriptorium-core.exe
         shell: cmd
         run: scripts\build-core.cmd cpu
 
       - name: Run native core tests
-        run: node --test --test-name-pattern="resampler|cache guardrails" test/native.test.js
+        run: node --test --test-name-pattern="resampler|decode errors" test/native.test.js

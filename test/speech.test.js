@@ -147,6 +147,7 @@ test('stock hallucinations are dropped, real speech kept', () => {
   assert.equal(keepRetrySegment({ text: '我' }, 'zh', 'ko'), false);
   assert.equal(keepRetrySegment({ text: 'Good morning everyone.' }, 'en', 'ko'), true);
   assert.equal(keepRetrySegment({ text: '안녕' }, 'ko', 'ko'), true);
+  assert.equal(keepRetrySegment({ text: '안녕' }, '', 'ko'), true);
   assert.equal(keepRetrySegment({ text: 'Hi' }, 'en', 'auto'), true);
 });
 

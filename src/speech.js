@@ -146,7 +146,7 @@ function mapSegments(reply, pieces, audio = null) {
 }
 
 const keepRetrySegment = (seg, replyLang, mainLang) =>
-  !mainLang || mainLang === 'auto' || replyLang === mainLang || seg.text.split(/\s+/).filter(w => /[\p{L}\p{N}]/u.test(w)).length >= 3;
+  !mainLang || mainLang === 'auto' || !replyLang || replyLang === mainLang || seg.text.split(/\s+/).filter(w => /[\p{L}\p{N}]/u.test(w)).length >= 3;
 
 function uncoveredChunks(chunk, reply) {
   const texts = (reply.segments || []).filter(s => (s.text || '').trim());

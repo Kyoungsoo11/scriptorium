@@ -32,7 +32,7 @@ function makeFakeEnv(root) {
   fs.mkdirSync(modelsDir, { recursive: true });
   fs.mkdirSync(nativeDir, { recursive: true });
   fs.writeFileSync(path.join(nativeDir, 'scriptorium-core.exe'), 'not-an-exe');
-  fs.writeFileSync(path.join(modelsDir, 'ggml-large-v3-turbo-q5_0.bin'), '');
+  fs.writeFileSync(path.join(modelsDir, require('../src/env').MODEL_FILES.asr), '');
   fs.writeFileSync(path.join(modelsDir, 'silero_vad.onnx'), '');
   return resolveEnv({ 'data-dir': dataDir, 'models-dir': modelsDir, native: nativeDir });
 }

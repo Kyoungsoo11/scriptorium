@@ -33,7 +33,7 @@ enum MenuId : UINT {
     ID_SHOW = 100, ID_OPEN_DATA, ID_OPEN_OUTPUT, ID_AUTOSTART, ID_CLEAN_RECORDINGS, ID_CLEAN_RUN, ID_CLEAN_ALL, ID_STOP_ALL, ID_EXIT,
     ID_STOP_FIRST = 1000, ID_EMPTY = 1900, ID_RUNNING_HEADER = 1901,
     ID_NEW_HEADER = 3000, ID_LABEL, ID_TITLE, ID_SOURCE, ID_MIC, ID_OUTPUT_DEVICE, ID_APP, ID_APP_REFRESH, ID_LANG,
-    ID_ADVANCED, ID_DIARIZE, ID_SPEAKERS, ID_DURATION, ID_PROMPT, ID_START, ID_TRANSCRIBE, ID_CLEAN, ID_FORM_STATUS, ID_ROW_FIRST = 10000,
+    ID_ADVANCED, ID_DIARIZE, ID_SPEAKERS, ID_DURATION, ID_STYLE, ID_START, ID_TRANSCRIBE, ID_CLEAN, ID_FORM_STATUS, ID_ROW_FIRST = 10000,
 };
 enum TimerId : UINT_PTR { TIMER_PROBE = 1, TIMER_POLL, TIMER_CLEAR_STATUS };
 enum class TrayState { Idle, Recording, Working };
@@ -94,12 +94,13 @@ struct App {
 
 struct Form {
     HWND header = nullptr, title = nullptr, source = nullptr, mic = nullptr, output = nullptr, app = nullptr, appRefresh = nullptr, lang = nullptr;
-    HWND advanced = nullptr, diarize = nullptr, speakers = nullptr, duration = nullptr, prompt = nullptr, start = nullptr, transcribe = nullptr, clean = nullptr, status = nullptr;
+    HWND advanced = nullptr, diarize = nullptr, speakers = nullptr, duration = nullptr, style = nullptr, start = nullptr, transcribe = nullptr, clean = nullptr, status = nullptr;
     std::vector<HWND> labels; std::vector<std::wstring> micIds, outputIds, appExes; std::vector<AppInfo> allApps; std::wstring defaultOutputId; Settings settings;
     bool statusError = false, starting = false, transcribing = false, cleaning = false, listsLoading = false, listsLoaded = false, appsLoaded = false;
 } form;
 
 const wchar_t *kLanguages[][2] = {{L"ko", L"한국어"}, {L"en", L"영어"}, {L"ja", L"일본어"}, {L"zh", L"중국어"}, {L"auto", L"자동 감지"}};
+const wchar_t *kStyles[][2] = {{L"verbatim", L"원문 그대로"}, {L"clean", L"군더더기 정리"}};
 const wchar_t *kSources[] = {L"마이크 + 컴퓨터 소리", L"컴퓨터 소리만", L"마이크만"};
 
 // ---- helpers ----------------------------------------------------------------------------------
@@ -431,7 +432,8 @@ void createForm() {
     form.advanced = makeBtn(L"고급 설정", ID_ADVANCED, BS_AUTOCHECKBOX); form.diarize = makeBtn(L"화자 분리", ID_DIARIZE, BS_AUTOCHECKBOX);
     lbl(L"화자 수"); form.speakers = edit(ID_SPEAKERS, L"자동", ES_NUMBER);
     lbl(L"시간 제한"); form.duration = edit(ID_DURATION, L"없음 (예: 50m, 1h30m)");
-    lbl(L"단어 힌트"); form.prompt = edit(ID_PROMPT, L"전문 용어를 쉼표로 (예: 세마포어, LRU)");
+    lbl(L"전사 문체"); form.style = combo(ID_STYLE); for (auto &st : kStyles) cbAdd(form.style, st[1]);
+    SendMessageW(form.style, CB_SETCURSEL, 0, 0);
     form.start = makeBtn(L"녹음 시작", ID_START, BS_DEFPUSHBUTTON); form.transcribe = makeBtn(L"파일 전사…", ID_TRANSCRIBE);
     form.clean = makeBtn(L"정리…", ID_CLEAN); form.status = makeLabel(L"", ID_FORM_STATUS);
 
@@ -452,12 +454,12 @@ int layoutForm(int m, int y, int w) {
     }
     move(form.advanced, fx, y, fw0, S(22)); y += S(22) + gap; ShowWindow(form.diarize, adv ? SW_SHOW : SW_HIDE);
     if (adv) { move(form.diarize, fx, y, fw0, S(22)); y += S(22) + gap; }
-    HWND extra[] = {form.speakers, form.duration, form.prompt};
+    HWND extra[] = {form.speakers, form.duration, form.style};
     for (int i = 0; i < 3; i++) {
         bool show = adv && (i != 0 || checked(form.diarize));
         ShowWindow(form.labels[kF + i], show ? SW_SHOW : SW_HIDE); ShowWindow(extra[i], show ? SW_SHOW : SW_HIDE);
         if (!show) continue;
-        move(form.labels[kF + i], m, y, labelW - S(6), rowH); move(extra[i], fx, y, i == 0 ? S(80) : fw0, rowH); y += rowH + gap;
+        move(form.labels[kF + i], m, y, labelW - S(6), rowH); move(extra[i], fx, y, i == 0 ? S(80) : fw0, i == 2 ? S(160) : rowH); y += rowH + gap;
     }
     y += S(4); const int startW = S(104), transW = S(96), cleanW = S(64), startH = S(30);
     move(form.clean, m, y, cleanW, startH); move(form.transcribe, m + cleanW + gap, y, transW, startH); move(form.start, m + w - startW, y, startW, startH); y += startH;
@@ -548,11 +550,13 @@ bool appendCommonArgs(std::vector<std::wstring> &args, bool overwrite, int &lang
     }
     langSel = std::clamp(cbSel(form.lang), 0, (int)std::size(kLanguages) - 1); adv = checked(form.advanced);
     bool diarize = adv && checked(form.diarize);
-    std::wstring speakers = diarize ? windowText(form.speakers) : L"", prompt = adv ? windowText(form.prompt) : L"";
+    std::wstring speakers = diarize ? windowText(form.speakers) : L"";
+    int styleSel = adv ? std::clamp(cbSel(form.style), 0, (int)std::size(kStyles) - 1) : 0;
     if (!speakers.empty() && _wtoi(speakers.c_str()) < 2) return (setFormStatus(L"화자 수는 2 이상의 숫자로 적거나 비워 주세요.", true), false);
     args.insert(args.end(), {L"--data-dir", g.paths.dataDir, L"--lang", kLanguages[langSel][0]});
     if (overwrite) args.push_back(L"--overwrite"); if (diarize) args.push_back(L"--diarize");
-    if (!speakers.empty()) args.insert(args.end(), {L"--speakers", speakers}); if (!prompt.empty()) args.insert(args.end(), {L"--prompt", prompt});
+    if (!speakers.empty()) args.insert(args.end(), {L"--speakers", speakers});
+    if (styleSel > 0) args.insert(args.end(), {L"--style", kStyles[styleSel][0]});
     return true;
 }
 
