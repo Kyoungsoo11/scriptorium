@@ -39,7 +39,6 @@ const TRANSCRIBE_PROPS = {
   speakers: int('Known speaker count; turns diarize on.', { minimum: 1 }),
   title: str('Title and .wav/.txt file name.'),
   overwrite: bool('Replace existing files with this name (default false).'),
-  prompt: str('Optional vocabulary hint (used only with custom Whisper models; ignored by Transcribe 2 Nano).'),
 };
 
 const TOOLS = [
@@ -76,9 +75,9 @@ const TOOLS = [
 class ToolError extends Error {}
 const present = v => v !== undefined && v !== null && v !== '';
 const pairArgs = pairs => pairs.flatMap(([k, v]) => (present(v) ? [k, String(v)] : []));
-const envArgs = env => (env ? pairArgs([['--data-dir', env.dataDir], ['--models-dir', env.modelsDir], ['--model', env.asrModel || env.whisperModel], ['--native', env.nativeDir]]) : []);
+const envArgs = env => (env ? pairArgs([['--data-dir', env.dataDir], ['--models-dir', env.modelsDir], ['--model', env.asrModel], ['--native', env.nativeDir]]) : []);
 const transcribeArgs = a => [
-  ...pairArgs([['--lang', a.language], ['--style', a.style], ['--speakers', a.speakers], ['--title', a.title], ['--prompt', a.prompt]]),
+  ...pairArgs([['--lang', a.language], ['--style', a.style], ['--speakers', a.speakers], ['--title', a.title]]),
   ...(a.diarize === true ? ['--diarize'] : a.diarize === false ? ['--no-diarize'] : []),
   ...(a.overwrite === true ? ['--overwrite'] : []),
 ];

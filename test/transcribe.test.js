@@ -69,7 +69,7 @@ function makeFakeEnv(root) {
   return resolveEnv({ 'data-dir': dataDir, 'models-dir': modelsDir, native: nativeDir });
 }
 
-test('TranscriptionRun.finish closes Whisper and frees this.audio before calling diarize', async () => {
+test('TranscriptionRun.finish closes Recognizer and frees this.audio before calling diarize', async () => {
   const origDiarize = speech.diarize;
   const events = [];
   const fakeProc = new EventEmitter();
@@ -88,10 +88,10 @@ test('TranscriptionRun.finish closes Whisper and frees this.audio before calling
   run.segments = [{ start: 0, end: 1500, text: '안녕하세요' }];
   run.audio = [new Float32Array(8000).fill(0.1), new Float32Array(8000).fill(0.2)];
   run.fedSamples = 16000;
-  run.whisper = {
+  run.recognizer = {
     proc: fakeProc,
     close() {
-      events.push(['whisper.close', run.audio.length]);
+      events.push(['recognizer.close', run.audio.length]);
       setTimeout(() => {
         fakeProc.exitCode = 0;
         fakeProc.emit('close', 0);
@@ -107,7 +107,7 @@ test('TranscriptionRun.finish closes Whisper and frees this.audio before calling
   try {
     const result = await run.finish();
     assert.deepEqual(events, [
-      ['whisper.close', 2],
+      ['recognizer.close', 2],
       ['diarize', 0, 16000],
     ]);
     assert.deepEqual(run.audio, []);
@@ -145,7 +145,7 @@ test('TranscriptionRun skips RAM audio buffering when loadAudio is provided and 
     run.transcript = tr;
     run.detector = { push: () => [], flush: () => [] };
     run.packer = { add: () => [], take: () => null };
-    run.whisper = { proc: { exitCode: 0 }, close: () => events.push('whisper.close') };
+    run.recognizer = { proc: { exitCode: 0 }, close: () => events.push('recognizer.close') };
 
     // Feed audio: must NOT accumulate in run.audio when loadAudio is set
     await run.feed(new Float32Array(8000).fill(0.2));
@@ -161,7 +161,7 @@ test('TranscriptionRun skips RAM audio buffering when loadAudio is provided and 
       return [{ start: 0, end: 2000, speaker: 'SPEAKER_00' }];
     };
     await run.finish();
-    assert.deepEqual(events, ['whisper.close', 'loadAudio', ['diarize', 16000]]);
+    assert.deepEqual(events, ['recognizer.close', 'loadAudio', ['diarize', 16000]]);
     assert.equal(store.listNotes({ search: '인공지능' }).length, 1);
 
     // Without loadAudio (--no-audio --diarize), feed buffers Int16Array and fail() still syncs FTS5
@@ -301,16 +301,16 @@ test('cmdTranscribe handles SIGINT cleanly: saves partial transcript, marks note
   fs.writeFileSync(audio1, 'dummy');
   fs.writeFileSync(audio2, 'dummy');
 
-  const origWhisperStart = native.Whisper.prototype.start;
-  const origWhisperTranscribe = native.Whisper.prototype.transcribe;
-  const origWhisperClose = native.Whisper.prototype.close;
+  const origRecStart = native.Recognizer.prototype.start;
+  const origRecTranscribe = native.Recognizer.prototype.transcribe;
+  const origRecClose = native.Recognizer.prototype.close;
   const origDecodeFile = native.decodeFile;
   const beforeListeners = listenerSnapshot();
 
   try {
-    native.Whisper.prototype.start = async () => ({ system: 'CPU' });
-    native.Whisper.prototype.transcribe = async () => ({ lang: 'ko', segments: [] });
-    native.Whisper.prototype.close = function () {
+    native.Recognizer.prototype.start = async () => ({ system: 'CPU' });
+    native.Recognizer.prototype.transcribe = async () => ({ lang: 'ko', segments: [] });
+    native.Recognizer.prototype.close = function () {
       this.closed = true;
     };
 
@@ -368,9 +368,9 @@ test('cmdTranscribe handles SIGINT cleanly: saves partial transcript, marks note
     assert.deepEqual(listenerSnapshot(), beforeListeners);
     assert.equal(fs.existsSync(path.join(outDir, 'lec2.txt')), false);
   } finally {
-    native.Whisper.prototype.start = origWhisperStart;
-    native.Whisper.prototype.transcribe = origWhisperTranscribe;
-    native.Whisper.prototype.close = origWhisperClose;
+    native.Recognizer.prototype.start = origRecStart;
+    native.Recognizer.prototype.transcribe = origRecTranscribe;
+    native.Recognizer.prototype.close = origRecClose;
     native.decodeFile = origDecodeFile;
     fs.rmSync(root, { recursive: true, force: true });
   }

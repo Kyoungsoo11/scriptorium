@@ -2,7 +2,7 @@
 // Shared transcription pipeline (VAD -> <=28 s packed chunks -> Transcribe 2 Nano -> optional diarization).
 
 const fs = require('node:fs');
-const { Whisper } = require('./native');
+const { Recognizer } = require('./native');
 const speech = require('./speech');
 const { SR, SpeechDetector, ChunkPacker, mapSegments, uncoveredChunks, isDuplicate, isSparse, keepRetrySegment, assignSpeakers, concat, floatToInt16 } = speech;
 const { toAltEntries, render } = require('./format');
@@ -28,9 +28,9 @@ class TranscriptionRun {
 
   async start() {
     const o = this.options;
-    this.whisper = new Whisper(this.env, { language: o.language || 'auto', threads: o.threads, style: o.style, beam: o.beam, prompt: o.prompt, useGpu: o.useGpu !== false, gpu: o.gpu, onStatus: this.log });
+    this.recognizer = new Recognizer(this.env, { language: o.language || 'auto', threads: o.threads, style: o.style, useGpu: o.useGpu !== false, gpu: o.gpu, onStatus: this.log });
     this.log('loading speech recognizer');
-    const ready = await this.whisper.start();
+    const ready = await this.recognizer.start();
     if (this.error) throw this.error;
     this.backend = (ready.backend === 'vulkan' || /VULKAN = 1|Vulkan/i.test(ready.system || '')) && o.useGpu !== false ? 'vulkan' : 'cpu';
     this.detector = new SpeechDetector(this.env, { threshold: o.vadThreshold });
@@ -58,7 +58,7 @@ class TranscriptionRun {
 
   submit(chunk) {
     if (!chunk || this.error) return;
-    const job = this.whisper.transcribe(chunk.audio, chunk.retry ? { language: 'auto' } : {})
+    const job = this.recognizer.transcribe(chunk.audio, chunk.retry ? { language: 'auto' } : {})
       .then(reply => {
         let segs = mapSegments(reply, chunk.pieces, chunk.audio);
         if (chunk.retry) {
@@ -139,7 +139,7 @@ class TranscriptionRun {
       speakers = ['SPEAKER_00'];
       this.emitChanges();
     } else if (this.separates && this.segments.length) {
-      if (this.whisper?.proc?.exitCode === null) await waitProcessExit(this.whisper.proc, 2000);
+      if (this.recognizer?.proc?.exitCode === null) await waitProcessExit(this.recognizer.proc, 2000);
       if (this.error) throw this.error;
       this.log('separating speakers');
       const t0 = Date.now();
@@ -162,14 +162,14 @@ class TranscriptionRun {
     };
   }
 
-  abort(err = new Error('interrupted')) { clearInterval(this.liveTimer); this.error ||= err; this.whisper?.close({ force: true }); }
+  abort(err = new Error('interrupted')) { clearInterval(this.liveTimer); this.error ||= err; this.recognizer?.close({ force: true }); }
   async fail(err) {
     clearInterval(this.liveTimer); this.audio = [];
     try { this.save(false, { syncSearch: true }); if (this.textPath && !this.segments.length) fs.rmSync(this.textPath, { force: true }); if (this.store && this.note) this.store.updateNote(this.note.id, { status: 'failed' }); } catch {}
     this.close();
     return err;
   }
-  close() { this.whisper?.close(); }
+  close() { this.recognizer?.close(); }
 }
 
 module.exports = { TranscriptionRun };

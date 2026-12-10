@@ -627,7 +627,7 @@ static std::vector<GroupedSeg> groupWordsToSegments(const transcribe_session *se
     return out;
 }
 
-static int cmdTranscribe(const std::wstring &model, const std::string &lang, int threads, const std::string &style, const std::string &prompt, bool useGpu, int gpu, bool verbose) {
+static int cmdTranscribe(const std::wstring &model, const std::string &lang, int threads, const std::string &style, bool useGpu, int gpu, bool verbose) {
     if (!verbose) transcribe_log_set([](transcribe_log_level, const char *, void *) {}, nullptr);
 
     std::string binDir = utf8(app::parentDir(app::exePath()));
@@ -678,7 +678,6 @@ static int cmdTranscribe(const std::wstring &model, const std::string &lang, int
         }
     }
     const bool supportsStyle = transcribe_model_supports(m, TRANSCRIBE_FEATURE_TRANSCRIPT_STYLE);
-    const bool supportsPrompt = transcribe_model_supports(m, TRANSCRIBE_FEATURE_CONTEXT_PROMPT);
 
     logj(JObj().str("event", "ready").flag("multilingual", caps.n_languages > 1 || caps.supports_language_detect)
              .str("backend", backend).str("arch", arch ? arch : "").str("variant", variant ? variant : "").str("system", sysInfo).done());
@@ -705,7 +704,6 @@ static int cmdTranscribe(const std::wstring &model, const std::string &lang, int
         rp.timestamps = TRANSCRIBE_TIMESTAMPS_AUTO;
         rp.language = (useLang.empty() || useLang == "auto") ? nullptr : useLang.c_str();
         if (supportsStyle) rp.transcript_style = (style == "clean") ? TRANSCRIBE_TRANSCRIPT_STYLE_CLEAN : TRANSCRIBE_TRANSCRIPT_STYLE_VERBATIM;
-        if (!prompt.empty() && supportsPrompt) rp.prompt = prompt.c_str();
 
         st = transcribe_run(sess, pcm.data(), (int)pcm.size(), &rp);
         if (st != TRANSCRIBE_OK && st != TRANSCRIBE_ERR_OUTPUT_TRUNCATED) {
@@ -758,11 +756,11 @@ int wmain(int argc, wchar_t **argv) {
         if ((!output.empty() || !app.empty()) && flag(L"--no-system")) return fail((output.empty() ? std::string("--app") : "--output-device") + " and --no-system cannot be used together");
         return cmdCapture(opt(L"--mic", L"default"), !flag(L"--no-system"), output, app);
     }
-    if (cmd == L"transcribe" || cmd == L"whisper") {
-        std::wstring model = opt(L"--model", L""); if (model.empty()) return fail(utf8(cmd) + " needs --model");
+    if (cmd == L"transcribe") {
+        std::wstring model = opt(L"--model", L""); if (model.empty()) return fail("transcribe needs --model");
         int defT = (int)std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u);
         return cmdTranscribe(model, utf8(opt(L"--lang", L"auto")), _wtoi(opt(L"--threads", std::to_wstring(defT)).c_str()),
-                             utf8(opt(L"--style", L"verbatim")), utf8(opt(L"--prompt", L"")),
+                             utf8(opt(L"--style", L"verbatim")),
                              !flag(L"--no-gpu"), _wtoi(opt(L"--gpu", L"0").c_str()), flag(L"--verbose"));
     }
     return fail("unknown command");

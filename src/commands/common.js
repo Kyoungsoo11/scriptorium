@@ -10,9 +10,9 @@ const { render, FORMATS } = require('../format');
 const { alive } = require('../activity');
 
 const DEFAULT_LANGUAGE = 'ko';
-const GLOBAL_VALUES = ['data-dir', 'models-dir', 'model', 'whisper-model', 'native', 'log-file'];
+const GLOBAL_VALUES = ['data-dir', 'models-dir', 'model', 'native', 'log-file'];
 const GLOBAL_BOOLEANS = ['quiet', 'help'];
-const TRANSCRIBE_VALUES = ['lang', 'style', 'prompt', 'backend', 'gpu', 'threads', 'beam', 'speakers', 'vad-threshold', 'title', 'format', 'out', 'output-dir'];
+const TRANSCRIBE_VALUES = ['lang', 'style', 'backend', 'gpu', 'threads', 'speakers', 'vad-threshold', 'title', 'format', 'out', 'output-dir'];
 const TRANSCRIBE_BOOLEANS = ['diarize', 'save', 'stream', 'text', 'overwrite'];
 const RECORD_VALUES = [...TRANSCRIBE_VALUES, 'duration', 'mic', 'output-device', 'app', 'audio-out'];
 const RECORD_BOOLEANS = [...TRANSCRIBE_BOOLEANS, 'system', 'audio', 'detach'];
@@ -52,9 +52,9 @@ function transcriptionOptions(opts, env) {
   if (opts.diarize === false && speakers > 1) throw new UsageError('--speakers needs speaker separation; drop --no-diarize');
   const lang = opts.lang || DEFAULT_LANGUAGE;
   return {
-    language: lang === 'auto' ? undefined : lang, style: opts.style, diarize: opts.diarize ?? speakers !== undefined, prompt: opts.prompt, speakers,
+    language: lang === 'auto' ? undefined : lang, style: opts.style, diarize: opts.diarize ?? speakers !== undefined, speakers,
     useGpu: opts.backend !== 'cpu', gpu: opts.gpu, threads: positive('threads', opts.threads) ?? (env ? autoThreads(env) : undefined),
-    beam: positive('beam', opts.beam), vadThreshold: check('vad-threshold', opts['vad-threshold'], n => n > 0 && n < 1, 'takes a number between 0 and 1'),
+    vadThreshold: check('vad-threshold', opts['vad-threshold'], n => n > 0 && n < 1, 'takes a number between 0 and 1'),
   };
 }
 

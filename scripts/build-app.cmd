@@ -1,6 +1,6 @@
 @echo off
 rem Builds native\scriptorium-app.cpp into build\app\Scriptorium.exe (the tray app).
-rem Needs only VS 2022 (Build Tools, Community, Pro or Enterprise): no whisper.cpp, no extra SDKs.
+rem Needs only VS 2022 (Build Tools, Community, Pro or Enterprise): no transcribe.cpp, no extra SDKs.
 rem Usage: scripts\build-app.cmd
 setlocal
 set ROOT=%~dp0..
