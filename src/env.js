@@ -28,20 +28,18 @@ function resolveEnv(opts = {}) {
   const native = nativeDir(opts);
   const appExe = process.env.SCRIPTORIUM_APP ? path.resolve(process.env.SCRIPTORIUM_APP)
     : PACKAGED ? path.join(ROOT, 'Scriptorium.exe') : path.join(ROOT, 'build', 'app', 'Scriptorium.exe');
-  const modelOpt = opts.model || opts['whisper-model'];
-  const asrModel = modelOpt ? path.resolve(modelOpt) : path.join(modelsDir, MODEL_FILES.asr);
+  const asrModel = opts.model ? path.resolve(opts.model) : path.join(modelsDir, MODEL_FILES.asr);
   return {
     dataDir, dbPath: path.join(dataDir, 'scriptorium.db'), recordingsDir: path.join(dataDir, 'recordings'),
-    runDir: path.join(dataDir, 'run'), cacheDir: path.join(dataDir, 'cache'), nativeDir: native, coreExe: path.join(native, 'scriptorium-core.exe'),
-    appExe, gpuBuild: fs.existsSync(path.join(native, 'ggml-vulkan.dll')), modelsDir,
-    asrModel, whisperModel: asrModel,
+    runDir: path.join(dataDir, 'run'), nativeDir: native, coreExe: path.join(native, 'scriptorium-core.exe'),
+    appExe, gpuBuild: fs.existsSync(path.join(native, 'ggml-vulkan.dll')), modelsDir, asrModel,
     vadModel: path.join(modelsDir, MODEL_FILES.vad), segmentationModel: path.join(modelsDir, MODEL_FILES.segmentation),
     embeddingModel: path.join(modelsDir, MODEL_FILES.embedding),
   };
 }
 
 function checkRequired(env, { diarize = false, speakers } = {}) {
-  const req = [['native helper', env.coreExe], ['speech model', env.asrModel || env.whisperModel], ['VAD model', env.vadModel]];
+  const req = [['native helper', env.coreExe], ['speech model', env.asrModel], ['VAD model', env.vadModel]];
   if (diarize && speakers !== 1) req.push(['speaker segmentation model', env.segmentationModel], ['speaker embedding model', env.embeddingModel]);
   return req.map(([name, file]) => ({ name, path: file, ok: fs.existsSync(file) }));
 }

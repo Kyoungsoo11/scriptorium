@@ -9,7 +9,7 @@ const { spawnSync } = require('node:child_process');
 const { resolveEnv } = require('../src/env');
 const { Store } = require('../src/store');
 const { WavWriter } = require('../src/audio');
-const { Capture, Whisper } = require('../src/native');
+const { Capture, Recognizer } = require('../src/native');
 const { TranscriptionRun } = require('../src/transcriber');
 const { cmdRecord, detachArgs } = require('../src/commands/record');
 
@@ -43,7 +43,7 @@ test('detachArgs strips --detach/--stream forms without corrupting option values
     ['--title', '강의'],
   );
   assert.deepEqual(detachArgs(['--title', '--detach', '--detach=true']), ['--title', '--detach']);
-  assert.deepEqual(detachArgs(['--prompt', '--stream', '--stream=true', '--no-detach']), ['--prompt', '--stream']);
+  assert.deepEqual(detachArgs(['--style', '--stream', '--stream=true', '--no-detach']), ['--style', '--stream']);
   assert.deepEqual(detachArgs(['--output-device', '--detach', '--detach=true']), ['--output-device', '--detach']);
   assert.deepEqual(detachArgs(['--title=--detach', '--detach=true']), ['--title=--detach']);
   assert.deepEqual(detachArgs(['--detach=true', '--', '--detach', '--stream']), ['--', '--detach', '--stream']);
@@ -110,14 +110,14 @@ test('cmdRecord marks note failed (not recording) when run.start() fails', async
   const root = tmp('scriptorium-rec-start-fail-');
   const outDir = path.join(root, 'out');
   const env = makeFakeEnv(root);
-  const origWhisperStart = Whisper.prototype.start;
-  const origWhisperClose = Whisper.prototype.close;
+  const origRecStart = Recognizer.prototype.start;
+  const origRecClose = Recognizer.prototype.close;
   const origAddComponent = Store.prototype.addComponent;
   const before = listenerSnapshot();
   try {
     await withFakeVad(async () => {
-      Whisper.prototype.start = async () => ({ system: 'CPU' });
-      Whisper.prototype.close = () => {};
+      Recognizer.prototype.start = async () => ({ system: 'CPU' });
+      Recognizer.prototype.close = () => {};
       Store.prototype.addComponent = () => {
         throw new Error('component insert failed');
       };
@@ -134,8 +134,8 @@ test('cmdRecord marks note failed (not recording) when run.start() fails', async
       assert.deepEqual(listenerSnapshot(), before);
     });
   } finally {
-    Whisper.prototype.start = origWhisperStart;
-    Whisper.prototype.close = origWhisperClose;
+    Recognizer.prototype.start = origRecStart;
+    Recognizer.prototype.close = origRecClose;
     Store.prototype.addComponent = origAddComponent;
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -145,15 +145,15 @@ test('cmdRecord marks note failed and removes signal listeners when capture.star
   const root = tmp('scriptorium-cap-start-fail-');
   const outDir = path.join(root, 'out');
   const env = makeFakeEnv(root);
-  const origWhisperStart = Whisper.prototype.start;
-  const origWhisperClose = Whisper.prototype.close;
+  const origRecStart = Recognizer.prototype.start;
+  const origRecClose = Recognizer.prototype.close;
   const origCaptureStart = Capture.prototype.start;
   const origCaptureStop = Capture.prototype.stop;
   const before = listenerSnapshot();
   try {
     await withFakeVad(async () => {
-      Whisper.prototype.start = async () => ({ system: 'CPU' });
-      Whisper.prototype.close = () => {};
+      Recognizer.prototype.start = async () => ({ system: 'CPU' });
+      Recognizer.prototype.close = () => {};
       Capture.prototype.start = async () => {
         throw new Error('microphone unavailable');
       };
@@ -172,8 +172,8 @@ test('cmdRecord marks note failed and removes signal listeners when capture.star
       assert.deepEqual(listenerSnapshot(), before);
     });
   } finally {
-    Whisper.prototype.start = origWhisperStart;
-    Whisper.prototype.close = origWhisperClose;
+    Recognizer.prototype.start = origRecStart;
+    Recognizer.prototype.close = origRecClose;
     Capture.prototype.start = origCaptureStart;
     Capture.prototype.stop = origCaptureStop;
     fs.rmSync(root, { recursive: true, force: true });
@@ -184,8 +184,8 @@ test('cmdRecord handles async run.feed() rejection and wav.write() throw in capt
   const root = tmp('scriptorium-data-err-');
   const outDir = path.join(root, 'out');
   const env = makeFakeEnv(root);
-  const origWhisperStart = Whisper.prototype.start;
-  const origWhisperClose = Whisper.prototype.close;
+  const origRecStart = Recognizer.prototype.start;
+  const origRecClose = Recognizer.prototype.close;
   const origCaptureStart = Capture.prototype.start;
   const origCaptureStop = Capture.prototype.stop;
   const origFeed = TranscriptionRun.prototype.feed;
@@ -196,8 +196,8 @@ test('cmdRecord handles async run.feed() rejection and wav.write() throw in capt
   process.on('unhandledRejection', onUnhandled);
   try {
     await withFakeVad(async () => {
-      Whisper.prototype.start = async () => ({ system: 'CPU' });
-      Whisper.prototype.close = () => {};
+      Recognizer.prototype.start = async () => ({ system: 'CPU' });
+      Recognizer.prototype.close = () => {};
       Capture.prototype.stop = async () => {};
 
       // Case 1: async run.feed() rejects
@@ -206,11 +206,11 @@ test('cmdRecord handles async run.feed() rejection and wav.write() throw in capt
         return { microphoneMuted: false };
       };
       TranscriptionRun.prototype.feed = async () => {
-        throw new Error('whisper pipe broke');
+        throw new Error('recognizer pipe broke');
       };
       await assert.rejects(
         () => cmdRecord(env, { title: 'feed-fail', 'output-dir': outDir, quiet: true }, []),
-        /whisper pipe broke/,
+        /recognizer pipe broke/,
       );
 
       // Case 2: synchronous wav.write() throws
@@ -236,8 +236,8 @@ test('cmdRecord handles async run.feed() rejection and wav.write() throw in capt
     });
   } finally {
     process.off('unhandledRejection', onUnhandled);
-    Whisper.prototype.start = origWhisperStart;
-    Whisper.prototype.close = origWhisperClose;
+    Recognizer.prototype.start = origRecStart;
+    Recognizer.prototype.close = origRecClose;
     Capture.prototype.start = origCaptureStart;
     Capture.prototype.stop = origCaptureStop;
     TranscriptionRun.prototype.feed = origFeed;

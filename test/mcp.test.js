@@ -140,6 +140,8 @@ test('MCP: start_recording passes outputDevice and app, and the tool documents t
   const props = TOOLS.find(t => t.name === 'scriptorium_start_recording').inputSchema.properties;
   assert.equal(props.app.type, 'string');
   assert.equal(props.outputDevice.type, 'string');
+  assert.equal('prompt' in props, false, 'legacy Whisper prompt arg must be removed');
+  assert.equal(props.style.type, 'string');
 });
 
 test('MCP: envArgs and child CLI invocations propagate --data-dir, --models-dir, --model and --native', async () => {

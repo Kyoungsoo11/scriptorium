@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { resolveEnv } = require('../src/env');
-const { Capture, Whisper, decodeFile } = require('../src/native');
+const { Capture, Recognizer, decodeFile } = require('../src/native');
 const { TranscriptionRun } = require('../src/transcriber');
 
 function withFakeCoreSpawn(script, fn) {
@@ -20,7 +20,7 @@ function withFakeCoreSpawn(script, fn) {
     });
 }
 
-test('Whisper handles stdin EPIPE without crashing and rejects transcribe() after exit', async () => {
+test('Recognizer handles stdin EPIPE without crashing and rejects transcribe() after exit', async () => {
   const unhandled = [];
   const onUncaught = e => unhandled.push(e);
   process.on('uncaughtException', onUncaught);
@@ -35,20 +35,20 @@ test('Whisper handles stdin EPIPE without crashing and rejects transcribe() afte
   `;
   try {
     await withFakeCoreSpawn(childScript, async () => {
-      const w = new Whisper({ coreExe: 'fake', whisperModel: 'm.bin' }, {});
-      await w.start();
+      const r = new Recognizer({ coreExe: 'fake', asrModel: 'm.gguf' }, {});
+      await r.start();
       // Large payload increases likelihood of EPIPE during write, and first chunk triggers child exit
       const samples = new Float32Array(16000 * 10);
-      await assert.rejects(() => w.transcribe(samples));
+      await assert.rejects(() => r.transcribe(samples));
       // Wait for process close event to settle, then calling transcribe() again must reject immediately
-      await new Promise(r => setTimeout(r, 50));
-      await assert.rejects(() => w.transcribe(new Float32Array(1600)), /simulated crash|speech recognizer exited|EPIPE/);
+      await new Promise(r0 => setTimeout(r0, 50));
+      await assert.rejects(() => r.transcribe(new Float32Array(1600)), /simulated crash|speech recognizer exited|EPIPE/);
       // Also calling transcribe() after explicit close() must reject immediately
-      const w2 = new Whisper({ coreExe: 'fake', whisperModel: 'm.bin' }, {});
-      await w2.start();
-      w2.close();
-      await assert.rejects(() => w2.transcribe(new Float32Array(1600)), /speech recognizer exited/);
-      await new Promise(r => w2.proc.once('close', r));
+      const r2 = new Recognizer({ coreExe: 'fake', asrModel: 'm.gguf' }, {});
+      await r2.start();
+      r2.close();
+      await assert.rejects(() => r2.transcribe(new Float32Array(1600)), /speech recognizer exited/);
+      await new Promise(res => r2.proc.once('close', res));
     });
     assert.deepEqual(unhandled, []);
   } finally {
@@ -80,14 +80,14 @@ test('TranscriptionRun.feed() aborts immediately when this.error is already set 
   };
 
   // 1. Pre-existing error stops feed() before VAD push() runs
-  run.error = new Error('whisper crashed');
-  await assert.rejects(() => run.feed(new Float32Array(1600)), /whisper crashed/);
+  run.error = new Error('recognizer crashed');
+  await assert.rejects(() => run.feed(new Float32Array(1600)), /recognizer crashed/);
   assert.equal(pushCalls, 0);
 
   // 2. Failing in-flight job while waiting at MAX_IN_FLIGHT aborts feed() immediately
   run.error = null;
   let rejectJob;
-  run.whisper = {
+  run.recognizer = {
     transcribe() {
       return new Promise((_resolve, reject) => {
         if (!rejectJob) rejectJob = reject;
@@ -205,20 +205,20 @@ test('scriptorium-core.exe handles decode errors and process-loopback capture cl
   }
 });
 
-test('Whisper forwards transcribe args (--model, --style) and reads ready backend', async () => {
+test('Recognizer forwards transcribe args (--model, --style) and reads ready backend', async () => {
   const childScript = `
     process.stderr.write(JSON.stringify({ event: 'ready', backend: 'cpu', arch: 'cohere_v2', variant: 'cohere-transcribe-2.0-nano', system: 'CPU' }) + '\\n');
   `;
   await withFakeCoreSpawn(childScript, async () => {
-    const w = new Whisper({ coreExe: 'fake', asrModel: 'm.gguf' }, { language: 'ko', style: 'clean', threads: 4, useGpu: false });
-    assert.equal(w.args[0], 'transcribe');
-    assert.ok(w.args.includes('--model') && w.args.includes('m.gguf'));
-    assert.ok(w.args.includes('--style') && w.args.includes('clean'));
-    assert.ok(w.args.includes('--no-gpu'));
-    const ready = await w.start();
+    const r = new Recognizer({ coreExe: 'fake', asrModel: 'm.gguf' }, { language: 'ko', style: 'clean', threads: 4, useGpu: false });
+    assert.equal(r.args[0], 'transcribe');
+    assert.ok(r.args.includes('--model') && r.args.includes('m.gguf'));
+    assert.ok(r.args.includes('--style') && r.args.includes('clean'));
+    assert.ok(r.args.includes('--no-gpu'));
+    const ready = await r.start();
     assert.equal(ready.arch, 'cohere_v2');
-    assert.equal(w.backend, 'cpu');
-    w.close();
+    assert.equal(r.backend, 'cpu');
+    r.close();
   });
 });
 
@@ -239,15 +239,15 @@ test('scriptorium-core.exe transcribe handles bad models cleanly and loads Trans
     assert.match(errObj.error, /cannot load model/);
 
     if (fs.existsSync(env.asrModel)) {
-      const w = new Whisper(env, { language: 'ko', threads: 2, useGpu: false });
-      const ready = await w.start();
+      const r = new Recognizer(env, { language: 'ko', threads: 2, useGpu: false });
+      const ready = await r.start();
       assert.equal(ready.arch, 'cohere_v2');
       assert.equal(ready.variant, 'cohere-transcribe-2.0-nano');
       assert.equal(ready.backend, 'cpu');
-      const empty = await w.transcribe(new Float32Array(0));
+      const empty = await r.transcribe(new Float32Array(0));
       assert.deepEqual(empty.segments, []);
-      w.close();
-      await new Promise(r => w.proc.once('close', r));
+      r.close();
+      await new Promise(res => r.proc.once('close', res));
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

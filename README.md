@@ -112,7 +112,7 @@ scriptorium stop
 | `--output-device <id>`, `--app <exe\|pid>` | 녹음할 스피커 / 프로그램 (id·exe는 `devices`) | 기본 스피커 전체 |
 | `--detach`, `--audio-out`, `--no-audio` | 백그라운드 / WAV 위치 / WAV 안 남김 | |
 
-전역: `--data-dir`, `--models-dir`, `--model` (호환 별칭 `--whisper-model`), `--quiet`. 전체 목록은 `scriptorium help`.
+전역: `--data-dir`, `--models-dir`, `--model`, `--quiet`. 전체 목록은 `scriptorium help`.
 
 **종료 코드**: 0 성공, 1 실행 실패, 2 잘못된 사용법, 3 같은 이름의 `.wav`/`.txt`가 이미 있음.
 

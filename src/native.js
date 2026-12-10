@@ -108,13 +108,11 @@ class Capture extends EventEmitter {
   }
 }
 
-class Whisper {
-  constructor(env, { language = 'auto', threads, style, beam, prompt, gpu, useGpu = true, verbose = false, onStatus } = {}) {
-    const model = env.asrModel || env.whisperModel;
+class Recognizer {
+  constructor(env, { language = 'auto', threads, style, gpu, useGpu = true, verbose = false, onStatus } = {}) {
     const args = [
-      'transcribe', '--model', model, '--lang', language,
+      'transcribe', '--model', env.asrModel, '--lang', language,
       ...(threads ? ['--threads', String(threads)] : []), ...(style ? ['--style', style] : []),
-      ...(beam ? ['--beam', String(beam)] : []), ...(prompt ? ['--prompt', prompt] : []),
       ...(!useGpu ? ['--no-gpu'] : []), ...(gpu !== undefined ? ['--gpu', String(gpu)] : []),
       ...(verbose ? ['--verbose'] : []),
     ];
@@ -171,4 +169,4 @@ class Whisper {
   }
 }
 
-module.exports = { listDevices, listApps, decodeFile, Capture, Whisper, Recognizer: Whisper, FloatStream };
+module.exports = { listDevices, listApps, decodeFile, Capture, Recognizer, FloatStream };

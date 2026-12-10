@@ -137,7 +137,7 @@ test('segments over digital silence are dropped, speech is kept', () => {
   assert.equal(mapSegments(reply, pieces).length, 2, 'without audio nothing changes');
 });
 
-test('whisper threads are shared with the work already running', () => {
+test('recognizer threads are shared with the work already running', () => {
   const { autoThreads, transcriptionOptions } = require('../src/commands/common');
   const data = tmp('scriptorium-data-');
   const run = path.join(data, 'run');
@@ -191,7 +191,7 @@ test('the language is Korean unless given; auto asks for detection', () => {
   assert.equal(language({}), 'ko');
   assert.equal(language({ lang: 'ko' }), 'ko');
   assert.equal(language({ lang: 'en' }), 'en');
-  assert.equal(language({ lang: 'auto' }), undefined, 'undefined = let Whisper detect it');
+  assert.equal(language({ lang: 'auto' }), undefined, 'undefined = let recognizer detect it');
 });
 
 test('a run keeps the audio only when it will separate speakers', () => {
