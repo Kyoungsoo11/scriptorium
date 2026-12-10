@@ -1,6 +1,6 @@
 {
   "name": "scriptorium",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Offline, server-free lecture/meeting transcription CLI (file and live recording) modelled on Alt, built on transcribe.cpp (Cohere Transcribe 2 Nano) and sherpa-onnx. Needs no Alt install.",
   "license": "MIT",
   "private": true,

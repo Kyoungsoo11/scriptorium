@@ -6,7 +6,7 @@
 - 특정 프로그램 소리만 녹음 (예: 브라우저 강의, Zoom만)
 - 화자 분리(기본 끔), 화자 이름 붙이기, SRT/VTT/Markdown/JSON 내보내기, 노트 검색
 - 묻는 화면 없는 CLI: 결과는 stdout JSON, 진행은 stderr → 스크립트·AI 에이전트에서 호출하기 좋음
-- Claude Desktop 채팅에서 "이 파일 전사해 줘", "녹음 시작해 줘"로 사용 (MCP 서버 내장)
+- Claude Desktop·Cursor·Claude Code 등 AI 클라이언트 채팅에서 "이 파일 전사해 줘", "녹음 시작해 줘"로 사용 (표준 stdio MCP 서버 내장)
 - 실행 중 네트워크 통신 없음
 
 > 강의 노트 앱 [Alt](https://altalt.io)의 전사 방식을 분석해 오픈소스 부품으로 새로 만든 도구다. Alt의 코드·바이너리·모델은 포함하지 않으며 Alt 개발사와 관계없다.
@@ -18,7 +18,7 @@
 1. **전사 문체 선택 (`--style`).** 기본값(`verbatim`)은 말한 내용을 그대로 옮기고, `--style clean`은 "음", "어" 같은 군더더기·반복을 줄여 깔끔하게 정리한다.
    - CLI: `--style clean`
    - 트레이 앱: 새 녹음 → 고급 설정 → **전사 문체**
-   - Claude: "군더더기 정리 문체(`style: clean`)로 전사해 줘"
+   - MCP(Claude 등): "군더더기 정리 문체(`style: clean`)로 전사해 줘"
 2. **전사본을 정리·요약할 때 강의 자료를 함께 준다.** 전사본을 Claude 등에 넘길 때 같은 회차의 슬라이드·PDF·강의 계획서를 같이 주면, 전문 용어나 고유명사를 자료 기준으로 바로잡고 내용을 자료 구조에 맞춰 정리할 수 있다.
 
 ## 설치
@@ -48,7 +48,7 @@ scriptorium doctor
 - **진행 중**: 녹음별 최근 문장, 일시 정지·재개·정지. 여러 녹음을 동시에 할 수 있다
 - 결과는 `문서\Scriptorium\<제목>.wav`와 `<제목>.txt`. 전사본은 녹음 중에도 계속 갱신된다
 - 아이콘: 빨간 점 = 녹음 중, 파란 점 = 전사 중. 창을 닫아도 녹음은 계속된다
-- CLI·Claude에서 시작한 작업도 앱에 보인다 (자동으로 뜨고, 끝나면 닫힘. 끄려면 `SCRIPTORIUM_NO_GUI=1`)
+- CLI·MCP에서 시작한 작업도 앱에 보인다 (자동으로 뜨고, 끝나면 닫힘. 끄려면 `SCRIPTORIUM_NO_GUI=1`)
 
 전사본 형식:
 
@@ -118,7 +118,11 @@ scriptorium stop
 
 **결과 JSON**: `noteId`, `title`, `language`, `audioSeconds`, `speakers`, `segments[{start, end, text, speaker}]`(ms) 등. `record`는 `audioPath`, `textPath`, `stopReason`이 추가된다.
 
-## Claude에서 쓰기 (MCP)
+## AI 클라이언트에서 쓰기 (MCP)
+
+표준 `stdio` MCP 서버(`scriptorium mcp`)를 내장하고 있어 Claude Desktop뿐 아니라 로컬 `stdio` MCP를 지원하는 클라이언트(Claude Code, Cursor, Windsurf, VS Code, Codex CLI, Gemini CLI, Antigravity 등)와 연결해 쓸 수 있다.
+
+### Claude Desktop
 
 설치 프로그램에서 **Claude Desktop에 연결**을 골랐거나 `.mcpb`를 설치했다면 바로 쓸 수 있다. zip 사용자는:
 
@@ -126,9 +130,28 @@ scriptorium stop
 scriptorium setup-claude
 ```
 
-등록 후 Claude Desktop을 트레이에서 완전히 종료했다가 다시 연다. 다른 MCP 클라이언트(Claude Code 등)는 `scriptorium mcp`를 stdio 서버로 등록한다.
+등록 후 Claude Desktop을 트레이에서 완전히 종료했다가 다시 연다.
 
-예시:
+### 다른 MCP 클라이언트
+
+클라이언트의 MCP 설정에 아래처럼 등록한다. Windows에서는 `scriptorium.cmd`보다 내장 `node.exe`를 직접 지정하는 편이 호환성이 좋다.
+
+```json
+{
+  "mcpServers": {
+    "scriptorium": {
+      "command": "C:\\Users\\<사용자>\\Scriptorium\\runtime\\node.exe",
+      "args": ["C:\\Users\\<사용자>\\Scriptorium\\app\\bin\\scriptorium.js", "mcp"]
+    }
+  }
+}
+```
+
+- zip을 다른 경로에 풀었다면 `C:\Users\<사용자>\Scriptorium`을 해당 폴더로 바꾼다.
+- 소스에서 직접 실행하는 경우 `command`를 `"node"`, `args`를 `["<소스 폴더>\\bin\\scriptorium.js", "mcp"]`로 지정한다.
+- 로컬 `stdio` 전용이므로 원격 HTTP URL만 받는 웹 전용 클라이언트에는 직접 연결할 수 없다.
+
+### 사용 예시 및 도구
 
 - "`D:\강의\3주차.m4a` 전사해 줘."
 - "크롬 소리만 녹음해 줘. 마이크는 빼고." → "녹음 멈춰."
